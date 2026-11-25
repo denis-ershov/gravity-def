@@ -6,6 +6,101 @@
 
 ---
 
+## [2.4.0] — 2026-11-25
+
+### ✨ Крупное обновление архитектуры и UX (по итогам аудита `vezlin1 v3.0.0` и `confeden v2.35.0`)
+
+#### 📋 Список изменённых файлов:
+* `tools/version.py` — Версия поднята до `2.4.0`.
+* `tools/unlocker_core.py` —
+  - Внедрён кэш проверки бинарников `inspect_binary_cached()` по `(path, size, mtime_ns)` в памяти и `backups/binary_cache.json` — обновление дашборда за **<5 мс** без повторного чтения 400 МБ файлов.
+  - Добавлена `find_locking_app_names()`: при блокировке файла патчер называет конкретные программы (`Antigravity IDE`, `Antigravity (Desktop)`), а не сухую ошибку `PermissionError`.
+* `tools/diagnostics.py` —
+  - Внедрено **окно свежести 15 минут** (`FRESH_LOG_SECONDS = 900`) в `detect_model_activity()`: старые ошибки из прошлых сессий больше не подсвечивают статус красным.
+  - Разделено 6 точных состояний модели: `WORKING`, `RATE_LIMITED` (429), `VERIFICATION_REQUIRED`, `LICENSE_REQUIRED`, `BLOCKED` (400/403), `IDLE`.
+* `tools/proxy_manager.py` —
+  - Многоступенчатая проверка прокси `TCP -> TLS -> Сертификат -> HTTP (non-5xx)` с классификацией `FailureStage` и советом пользователю + авто-retry через 3 секунды при сбое.
+  - `ProxyWatchdog` теперь автоматически отслеживает включение/выключение VPN, сбрасывает DNS-кэш и перепроверяет рабочий узел.
+* `tools/gui_app.py` —
+  - Полный рефакторинг интерфейса на 3 чистые вкладки (`📊 Обзор`, `🛠️ Инструменты`, `🌐 Сеть и Бэкапы`) — ни одной обрезанной кнопки и максимум читаемости.
+  - Добавлен переключатель **☀️ Светлая (Catppuccin Latte) / 🌙 Тёмная (Catppuccin Mocha)** тема в шапке окна.
+  - Использование `inspect_binary_cached()` и отображение всех 6 статусов модели.
+* `mcp/win_unlocker_mcp.py`, `crates/gravity-cli/`, `unlocker.ps1`, `tools/unlocker.sh`, `Запустить_Анлокер.bat`, `README.md`, `docs/SYSTEM_ARCHITECTURE.md` — Синхронизированы на `2.4.0`, пересобраны `AntigravityUnlocker.exe` и `gravity-cli.exe`.
+
+---
+
+## [2.3.0] — 2026-11-25
+
+### 🐛 Исправление логов GUI, демона автопатча, TCP-парсера и синхронизация версий
+
+#### 📋 Список изменённых и созданных файлов:
+* `tools/version.py` — Создан единый источник правды для версии приложения (`APP_VERSION = "2.3.0"`, `APP_TITLE`).
+* `tools/gui_app.py` —
+  - Добавлен потокобезопасный перехватчик `ConsoleStreamRedirector` (`sys.stdout`/`sys.stderr` → `self.console`) и перевод `self.log()` в главный UI-поток через `self.after(0, ...)`. Исправлена пустая консоль при запуске патча из `--windowed` `.exe`.
+  - Добавлена кнопка **«📋 Копировать лог»** в шапке консоли.
+  - Исправлена обрезка кнопки **«🚀 GitHub»** в 3-м ряду (окно `980x760`, компактные подписи кнопок).
+  - Карточка демона теперь диагностирует ошибку `0x800702E4` (`ОШИБКА UAC [ПЕРЕУСТАНОВИТЕ]`) и чинит задачу одним кликом.
+* `tools/unlocker_core.py` —
+  - Исправлен демон автопатча `install_task_daemon()`: регистрация через `Register-ScheduledTask` с **`-RunLevel Highest`** (устраняет `0x800702E4` для `AntigravityUnlocker.exe` с `--uac-admin`) и двумя триггерами (**Вход в систему + каждые 15 минут**).
+  - Добавлено логирование фоновой работы демона в `backups/daemon.log` и функция `get_daemon_info()`.
+  - Исправлен `parse_tcp_global()` (устранено `UNKNOWN` в `--windowed` `.exe`: добавлен `CREATE_NO_WINDOW`, декодирование `utf-8`/`cp866`/`cp1251` и поддержка русской/английской локалей Windows).
+* `tools/diagnostics.py`, `tools/unlocker.py`, `mcp/win_unlocker_mcp.py`, `crates/gravity-cli/Cargo.toml`, `crates/gravity-cli/src/main.rs`, `unlocker.ps1`, `tools/unlocker.sh`, `Запустить_Анлокер.bat`, `README.md`, `docs/SYSTEM_ARCHITECTURE.md` — Все версии синхронизированы до `2.3.0`.
+* `AntigravityUnlocker.exe` и `crates/gravity-cli/target/release/gravity-cli.exe` — Пересобраны в версии `2.3.0`.
+
+#### 💡 Обоснование изменений:
+* В `--windowed` сборке `sys.stdout` не был привязан к Tkinter-виджету, из-за чего весь вывод `execute_unlock()` терялся.
+* Задача Планировщика `AntigravityUnlockerDaemon` ранее создавалась без `/rl HIGHEST` и падала при каждом запуске с кодом `-2147024156` (`0x800702E4: ERROR_ELEVATION_REQUIRED`).
+
+---
+
+## [2.2.1] — 2026-11-23
+
+### 🔧 Исправление анлока для Antigravity IDE 2.6+ (`~/.gemini/bin/agy.exe` и `agy.version.json`)
+
+#### 📋 Список изменённых файлов:
+* `tools/unlocker_core.py` — Исправлена функция `safe_terminate_process()` (убран безусловный пропуск `--hub`, защищается только реальное дерево предков `my_pids`, чтобы автономный `AntigravityUnlocker.exe` мог закрыть и пропатчить `agy.exe`). Добавлена `sync_agy_sidecar_metadata()`, сохраняющая исходный `mtime` и обновляющая `mtimeMs`/`sha512` в `agy.version.json` (для прохождения `doesSidecarMatchStats` в `extensions/agy/vscode/extension.js`).
+* `tools/diagnostics.py` — В `get_candidate_log_paths()` добавлен прямой путь `~/.gemini/antigravity/cli.log`, а в `_LS_REFUSAL_RE` добавлен паттерн `reason=ineligible` (для диагностики отказа `get_auth_status valid=false` в IDE).
+* `AntigravityUnlocker.exe` — Пересобран автономный GUI-бинарник с исправлением.
+
+#### 💡 Обоснование изменений:
+* Начиная с обновления Antigravity IDE от 17 ноября, расширение `extensions/agy` скачивает автономный бэкенд `v1.5.15` в `~/.gemini/bin/agy.exe` и проверяет `mtimeMs`/`sha512` через `agy.version.json`. Из-за старого фильтра `--hub` файл `agy.exe` не закрывался и оставался непропатченным (`reason=ineligible`).
+
+---
+
+## [2.2.0] — 2026-11-23
+
+### 🛡️ Обновление по результатам аудита референсов (confeden v2.32.2.1–v2.34.0, agy-unlock v2.2.5, vezlin1 v2.5.0)
+
+#### 📋 Список изменённых файлов:
+* `tools/backup_manager.py` — Внедрён транзакционный журнал патчей `backups/journal.json` с поточным расчётом SHA-256 (`compute_sha256`, `record_patch_journal`, `load_patch_journal`, `clear_journal_entry`). При `restore_backup()` добавлена защита от перезаписи обновлённого Google бинарника старым бэкапом.
+* `tools/unlocker_core.py` — Добавлены:
+  - `cleanup_orphaned_processes()`: безопасная уборка зависших (осиротевших) процессов Antigravity / Sidecar SDK с мёртвым родительским PID без затрагивания активного дерева и `--hub`.
+  - `reopen_ide_interactive()`: безопасный перезапуск IDE из фоновой Session 0 через одноразовую интерактивную задачу `schtasks /it`.
+  - Параллельный быстрый откат `execute_rollback()` через `ThreadPoolExecutor` (включая снятие задачи автопатчера).
+  - Фиксация SHA-256 транзакций в `patch_binaries()` / `unpatch_binaries()`.
+* `tools/diagnostics.py` — Добавлены:
+  - Детектор активного VPN (`detect_active_vpn`) со списком путей для исключений Split Tunneling.
+  - Расширенный парсер логов `detect_model_activity()` с разделением `403 UNSUPPORTED_LOCATION` (авторизация `onboardUser` / `FetchConfig`) и `400 FAILED_PRECONDITION`, извлечением `detected_location` и дедупликацией `API Error: {Reason:UNSUPPORTED_LOCATION}`.
+  - Экспорт структурированного JSON-отчёта (`--json`, `collect_diagnostics_report()`).
+* `tools/proxy_manager.py` — В `SNI_HOSTS` добавлен `aicode.googleapis.com`, добавлена проверка `is_direct_google_ip()` против `passthrough`-утечек.
+* `tools/gui_app.py` — Обновлён интерфейс до версии 2.2: добавлен динамический VPN-баннер с кнопкой «📋 Скопировать пути для Split Tunneling» и кнопка «🧽 Убрать зависшие процессы».
+* `crates/gravity-cli/Cargo.toml` и `crates/gravity-cli/src/main.rs` — Обновлено нативное Rust-ядро до `2.2.0`: добавлены `status --json`, детектор активных VPN-адаптеров и проверка `passthrough_warning`.
+* `mcp/win_unlocker_mcp.py` — В `status()` добавлены данные детектора VPN и версия `2.2.0`, добавлен новый MCP-инструмент `cleanup_orphans()`.
+* `docs/SYSTEM_ARCHITECTURE.md` — Обновлена архитектурная документация.
+
+#### 💡 Обоснование изменений:
+* Предотвращена блокировка патчинга зависшими процессами Sidecar SDK после закрытия IDE.
+* Исключён риск повреждения обновлённой IDE старым бэкапом при откате (SHA-256 журнал).
+* Ускорен полный откат системы за счёт параллельного выполнения независимых шагов.
+* Пользователи с активным VPN сразу видят предупреждение и в 1 клик копируют пути для Split Tunneling.
+* Диагностика точно отличает блокировку входа (403) от блокировки модели (400) и умеет отдавать JSON для AI-агентов.
+
+#### 🔄 Сведения о совместимости, миграциях и откате:
+* Breaking changes отсутствуют, 100% обратная совместимость.
+* Журнал `backups/journal.json` создаётся автоматически при первом патчинге и не требует миграции.
+
+---
+
 ## [2.1.0] — 2026-11-17
 
 ### ⚡ Комплексный релиз Antigravity Unlocker 2.1: Rust Core, Safe Process Protection, TCP Tuning, V8 Cleaner & Multi-Orchestrator

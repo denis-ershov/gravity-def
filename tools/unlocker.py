@@ -13,6 +13,7 @@ if parent_dir not in sys.path:
 if current_dir not in sys.path:
     sys.path.insert(0, current_dir)
 
+from tools.version import APP_VERSION, APP_TITLE
 from tools.unlocker_core import (
     execute_unlock, execute_rollback, patch_binaries, unpatch_binaries,
     tune_tcp_stack, clean_ide_cache, install_task_daemon, uninstall_task_daemon,
@@ -27,7 +28,7 @@ if __name__ == "__main__":
         except Exception:
             pass
 
-    parser = argparse.ArgumentParser(description="Antigravity Unlocker 2.1 CLI")
+    parser = argparse.ArgumentParser(description=f"{APP_TITLE} CLI")
     parser.add_argument("--apply", action="store_true", help="Применить полный комплексный анлок")
     parser.add_argument("--restore", action="store_true", help="Полный откат системы к исходному состоянию")
     parser.add_argument("--patch-only", action="store_true", help="Только патчинг бинарников")

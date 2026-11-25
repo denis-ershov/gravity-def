@@ -6,6 +6,8 @@ import json
 import time
 import shutil
 import re
+import hashlib
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 current_dir = os.path.dirname(os.path.abspath(__file__))
@@ -15,7 +17,11 @@ if parent_dir not in sys.path:
 if current_dir not in sys.path:
     sys.path.insert(0, current_dir)
 
-from tools.backup_manager import create_backup, restore_backup, list_backups, BACKUP_ROOT
+from tools.version import APP_VERSION
+from tools.backup_manager import (
+    create_backup, restore_backup, list_backups, BACKUP_ROOT,
+    compute_sha256, record_patch_journal, clear_journal_entry, load_patch_journal
+)
 from tools.proxy_manager import (
     find_best_proxy, pin_hosts, unpin_hosts, get_current_pinned_ip,
     clean_leaking_nrpt_rules
@@ -40,16 +46,21 @@ def elevate_process(args=None):
     if is_admin():
         return True
     
-    script = os.path.abspath(sys.argv[0])
-    params = " ".join([f'"{a}"' for a in (args or sys.argv[1:])])
+    params = " ".join([f'"{a}"' for a in (args if args is not None else sys.argv[1:])])
     executable = sys.executable
+
+    if getattr(sys, "frozen", False):
+        cmd_params = params
+    else:
+        script = os.path.abspath(sys.argv[0])
+        cmd_params = f'"{script}" {params}'.strip()
 
     print("[*] Запрос прав Администратора для модификации системных параметров...")
     ret = ctypes.windll.shell32.ShellExecuteW(
         None,
         "runas",
         executable,
-        f'"{script}" {params}',
+        cmd_params,
         None,
         1 # SW_SHOWNORMAL
     )
@@ -170,11 +181,121 @@ def get_binary_paths():
             found.append(p)
     return found
 
+_BINARY_STATUS_MEM_CACHE = {}
+
+def _binary_cache_path() -> str:
+    os.makedirs(BACKUP_ROOT, exist_ok=True)
+    return os.path.join(BACKUP_ROOT, "binary_cache.json")
+
+def inspect_binary_cached(bpath: str) -> dict:
+    """
+    Быстрая проверка сигнатур бинарника с кэшированием по (path, size, mtime_ns).
+    Исключает повторное чтение 150-240 МБ файлов на каждое обновление дашборда (<5 мс).
+    """
+    fname = os.path.basename(bpath)
+    try:
+        st = os.stat(bpath)
+    except OSError as e:
+        return {"name": fname, "path": bpath, "error": str(e)}
+
+    norm_key = os.path.normpath(bpath).lower()
+    sig = (st.st_size, st.st_mtime_ns)
+
+    # 1. Память процесса
+    mem = _BINARY_STATUS_MEM_CACHE.get(norm_key)
+    if mem and mem.get("_sig") == sig:
+        res = dict(mem)
+        res.pop("_sig", None)
+        res["pending_patch"] = os.path.exists(bpath + ".pending_patch")
+        return res
+
+    # 2. Дисковый кэш backups/binary_cache.json
+    disk_cache = {}
+    cpath = _binary_cache_path()
+    if os.path.isfile(cpath):
+        try:
+            with open(cpath, "r", encoding="utf-8") as cf:
+                disk_cache = json.load(cf)
+            entry = disk_cache.get(norm_key)
+            if entry and entry.get("size") == st.st_size and entry.get("mtime_ns") == st.st_mtime_ns:
+                cached_res = {
+                    "name": fname,
+                    "path": bpath,
+                    "ineligible": entry["ineligible"],
+                    "inexigible": entry["inexigible"],
+                    "https_proxy": entry["https_proxy"],
+                    "ag_ls_proxy": entry["ag_ls_proxy"],
+                    "pending_patch": os.path.exists(bpath + ".pending_patch"),
+                }
+                _BINARY_STATUS_MEM_CACHE[norm_key] = {**cached_res, "_sig": sig}
+                return cached_res
+        except Exception:
+            disk_cache = {}
+
+    # 3. Полное чтение файла (только при первом запуске или после изменения/обновления файла)
+    try:
+        with open(bpath, "rb") as f:
+            data = f.read()
+        res = {
+            "name": fname,
+            "path": bpath,
+            "ineligible": data.count(SIG_INELIGIBLE),
+            "inexigible": data.count(SIG_INEXIGIBLE),
+            "https_proxy": data.count(SIG_HTTPS_PROXY),
+            "ag_ls_proxy": data.count(SIG_AG_PROXY),
+            "pending_patch": os.path.exists(bpath + ".pending_patch"),
+        }
+        _BINARY_STATUS_MEM_CACHE[norm_key] = {**res, "_sig": sig}
+        disk_cache[norm_key] = {
+            "size": st.st_size,
+            "mtime_ns": st.st_mtime_ns,
+            "ineligible": res["ineligible"],
+            "inexigible": res["inexigible"],
+            "https_proxy": res["https_proxy"],
+            "ag_ls_proxy": res["ag_ls_proxy"],
+        }
+        try:
+            with open(cpath, "w", encoding="utf-8") as cf:
+                json.dump(disk_cache, cf, indent=2, ensure_ascii=False)
+        except Exception:
+            pass
+        return res
+    except Exception as e:
+        return {"name": fname, "path": bpath, "error": str(e)}
+
+def find_locking_app_names(bpath: str) -> list:
+    """
+    Определяет человекопонятные имена программ, которые удерживают блокировку файла,
+    чтобы подсказать пользователю, какое именно приложение нужно закрыть.
+    """
+    fname = os.path.basename(bpath).lower()
+    apps = set()
+    try:
+        import psutil
+        for proc in psutil.process_iter(["name", "exe"]):
+            try:
+                pname = (proc.info.get("name") or "").lower()
+                if pname == fname or pname in ("antigravity.exe", "antigravity ide.exe", "agy.exe", "language_server.exe"):
+                    if pname == "antigravity ide.exe":
+                        apps.add("Antigravity IDE")
+                    elif pname == "antigravity.exe":
+                        apps.add("Antigravity (Desktop)")
+                    elif pname == "agy.exe":
+                        apps.add("Antigravity CLI / IDE Backend (agy.exe)")
+                    else:
+                        apps.add(proc.info.get("name"))
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                pass
+    except Exception:
+        pass
+    return sorted(apps)
+
 def safe_terminate_process(proc_name: str) -> None:
     """
     Безопасное завершение процессов с именем proc_name.
-    Защищает текущий процесс, его предков (включая сессию IDE и Antigravity Hub)
-    от случайного самозавершения.
+    Защищает ТОЛЬКО текущий процесс и его реальных предков (my_pids),
+    чтобы при запуске из отдельного AntigravityUnlocker.exe можно было
+    корректно закрыть и пропатчить agy.exe (бэкенд Antigravity IDE 2.6+).
     """
     target_name = proc_name.lower()
     my_pids = {os.getpid()}
@@ -195,17 +316,92 @@ def safe_terminate_process(proc_name: str) -> None:
                     pid = proc.info.get('pid')
                     if pid in my_pids:
                         continue  # Защита собственного древа процессов
-                    cmdline = " ".join(proc.info.get('cmdline') or [])
-                    # Если это активный Antigravity Hub / агент - не прерывать
-                    if "--hub" in cmdline or "--app_data_dir" in cmdline:
-                        continue
                     proc.kill()
             except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
                 pass
     except Exception:
-        # Fallback на taskkill только для language_server (никогда для agy.exe вслепую)
-        if target_name not in ("agy.exe", "antigravity.exe", "antigravity ide.exe"):
+        if target_name not in ("antigravity.exe", "antigravity ide.exe"):
             subprocess.run(["taskkill", "/F", "/IM", proc_name], capture_output=True)
+
+def sync_agy_sidecar_metadata(bpath: str, orig_stat, new_data: bytes) -> None:
+    """
+    Синхронизация метаданных для ~/.gemini/bin/agy.exe и agy.version.json (IDE 2.6+):
+    1. Восстанавливает исходные atime/mtime файла (для doesSidecarMatchStats).
+    2. Обновляет sha512 и mtimeMs в agy.version.json, чтобы расширение IDE не считало файл повреждённым.
+    """
+    try:
+        if orig_stat is not None:
+            os.utime(bpath, (orig_stat.st_atime, orig_stat.st_mtime))
+    except Exception:
+        pass
+
+    sidecar_path = os.path.join(os.path.dirname(bpath), "agy.version.json")
+    if os.path.basename(bpath).lower() == "agy.exe" and os.path.isfile(sidecar_path):
+        try:
+            with open(sidecar_path, "r", encoding="utf-8") as sf:
+                meta = json.load(sf)
+            st = os.stat(bpath)
+            meta["size"] = len(new_data)
+            meta["mtimeMs"] = st.st_mtime * 1000.0
+            meta["sha512"] = hashlib.sha512(new_data).hexdigest()
+            with open(sidecar_path, "w", encoding="utf-8") as sf:
+                json.dump(meta, sf, indent=2, ensure_ascii=False)
+            print("  [+] agy.version.json: Метаданные (mtimeMs/sha512) синхронизированы с патчем.")
+        except Exception as e:
+            print(f"  [!] agy.version.json: Не удалось обновить метаданные: {e}")
+
+def cleanup_orphaned_processes() -> list:
+    """
+    Уборка зависших (осиротевших) процессов Antigravity / Sidecar SDK.
+    Завершает ТОЛЬКО те процессы language_server / sidecar / agy, чей родительский PID уже мёртв.
+    Активные сессии с живым родителем, а также текущее дерево процессов и --hub строго защищены.
+    """
+    cleaned = []
+    my_pids = {os.getpid()}
+    try:
+        import psutil
+        curr = psutil.Process()
+        for p in curr.parents():
+            my_pids.add(p.pid)
+    except Exception:
+        return cleaned
+
+    target_names = {
+        "language_server.exe",
+        "language_server_windows_x64.exe",
+        "sidecar.exe",
+        "antigravity_sidecar.exe",
+        "agy.exe",
+    }
+
+    try:
+        import psutil
+        alive_pids = set(psutil.pids())
+        for proc in psutil.process_iter(['pid', 'ppid', 'name', 'cmdline']):
+            try:
+                pname = (proc.info.get('name') or "").lower()
+                if pname not in target_names:
+                    continue
+                pid = proc.info.get('pid')
+                ppid = proc.info.get('ppid')
+                if pid in my_pids:
+                    continue
+                cmdline = " ".join(proc.info.get('cmdline') or [])
+                if "--hub" in cmdline or "--app_data_dir" in cmdline:
+                    continue
+                # Проверяем, жив ли родитель
+                if ppid and ppid not in alive_pids:
+                    proc.kill()
+                    cleaned.append((pid, pname))
+                    print(f"  [+] Завершён осиротевший процесс: {pname} (PID {pid}, мёртвый родитель {ppid})")
+            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+                pass
+    except Exception:
+        pass
+
+    if not cleaned:
+        print("  [i] Зависших осиротевших процессов Antigravity не обнаружено.")
+    return cleaned
 
 def apply_pending_patches():
     """
@@ -217,10 +413,14 @@ def apply_pending_patches():
         if os.path.exists(pending):
             fname = os.path.basename(bpath)
             try:
+                orig_stat = os.stat(bpath)
+                safe_terminate_process(fname)
+                time.sleep(0.5)
                 with open(pending, "rb") as pf:
                     pdata = pf.read()
                 with open(bpath, "wb") as bf:
                     bf.write(pdata)
+                sync_agy_sidecar_metadata(bpath, orig_stat, pdata)
                 os.remove(pending)
                 print(f"  [+] {fname}: Отложенный патч успешно применен.")
             except PermissionError:
@@ -233,7 +433,9 @@ def patch_binaries():
     Двухуровневый патчинг бинарников с сохранением байтовой длины:
     1. ineligible -> inexigible (10 байт в 10 байт) — обход регионального гейта Google.
     2. https_proxy -> AG_LS_PROXY (11 байт в 11 байт) — изолированное чтение переменной прокси.
+    Ведёт транзакционный SHA-256 журнал в backups/journal.json и синхронизирует agy.version.json.
     """
+    cleanup_orphaned_processes()
     apply_pending_patches()
     bins = get_binary_paths()
     if not bins:
@@ -244,6 +446,7 @@ def patch_binaries():
     for bpath in bins:
         fname = os.path.basename(bpath)
         try:
+            orig_stat = os.stat(bpath)
             with open(bpath, "rb") as f:
                 data = f.read()
 
@@ -254,9 +457,10 @@ def patch_binaries():
 
             need_patch = (inel_cnt > 0) or (proxy_cnt > 0)
             if need_patch:
-                # Безопасно завершаем конкурирующие процессы
+                orig_hash = hashlib.sha256(data).hexdigest()
+                # Безопасно завершаем конкурирующие процессы (кроме собственного дерева)
                 safe_terminate_process(fname)
-                time.sleep(0.3)
+                time.sleep(0.6)
 
                 new_data = data
                 changes = []
@@ -267,18 +471,25 @@ def patch_binaries():
                     new_data = new_data.replace(SIG_HTTPS_PROXY, SIG_AG_PROXY)
                     changes.append(f"прокси-канал: {proxy_cnt} замен")
 
+                patched_hash = hashlib.sha256(new_data).hexdigest()
+
                 try:
                     with open(bpath, "wb") as f:
                         f.write(new_data)
+                    sync_agy_sidecar_metadata(bpath, orig_stat, new_data)
+                    record_patch_journal(bpath, orig_hash, patched_hash)
                     print(f"  [+] {fname}: Успешно пропатчен ({', '.join(changes)}).")
                     patched_any = True
                 except PermissionError:
-                    print(f"  [!] {fname}: Файл заблокирован активным процессом ({', '.join(changes)}).")
+                    lockers = find_locking_app_names(bpath)
+                    who = f" ({', '.join(lockers)})" if lockers else ""
+                    print(f"  [!] {fname}: Файл занят запущенным приложением{who}. Закройте его и повторите.")
                     try:
                         pending_file = bpath + ".pending_patch"
                         with open(pending_file, "wb") as pf:
                             pf.write(new_data)
-                        print(f"      Создан файл отложенного обновления: {fname}.pending_patch (применится при перезапуске).")
+                        record_patch_journal(bpath, orig_hash, patched_hash)
+                        print(f"      Создан отложенный патч: {fname}.pending_patch (автоматически применится демоном/перезапуском).")
                     except Exception as pe:
                         print(f"      Не удалось создать отложенный патч: {pe}")
             elif inex_cnt > 0:
@@ -294,11 +505,13 @@ def unpatch_binaries():
     Чистый откат бинарников:
     1. inexigible -> ineligible
     2. AG_LS_PROXY -> https_proxy
+    Очищает запись в транзакционном SHA-256 журнале и синхронизирует agy.version.json.
     """
     bins = get_binary_paths()
     for bpath in bins:
         fname = os.path.basename(bpath)
         try:
+            orig_stat = os.stat(bpath)
             with open(bpath, "rb") as f:
                 data = f.read()
 
@@ -307,7 +520,7 @@ def unpatch_binaries():
 
             if inex_cnt > 0 or ag_proxy_cnt > 0:
                 safe_terminate_process(fname)
-                time.sleep(0.3)
+                time.sleep(0.6)
 
                 new_data = data.replace(SIG_INEXIGIBLE, SIG_INELIGIBLE)
                 new_data = new_data.replace(SIG_AG_PROXY, SIG_HTTPS_PROXY)
@@ -315,9 +528,11 @@ def unpatch_binaries():
                 try:
                     with open(bpath, "wb") as f:
                         f.write(new_data)
+                    sync_agy_sidecar_metadata(bpath, orig_stat, new_data)
+                    clear_journal_entry(bpath)
                     print(f"  [+] {fname}: Полностью откачен обратно (регион: {inex_cnt}, прокси: {ag_proxy_cnt}).")
                 except PermissionError:
-                    print(f"  [!] {fname}: Файл заблокирован активным процессом. Откат отложен до перезапуска.")
+                    print(f"  [!] {fname}: Файл заблокирован активным процессом. Закройте IDE для отката.")
         except Exception as e:
             print(f"  [-] {fname}: Ошибка отката: {e}")
 
@@ -355,19 +570,52 @@ def get_tcp_snapshot_path():
     os.makedirs(BACKUP_ROOT, exist_ok=True)
     return os.path.join(BACKUP_ROOT, "tcp_state.json")
 
+_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
+
 def parse_tcp_global():
-    """Парсинг текущих глобальных настроек TCP Windows из netsh."""
+    """
+    Парсинг текущих глобальных настроек TCP Windows из netsh.
+    Поддерживает английскую и русскую локали Windows, а также работу из --windowed .exe.
+    """
     try:
-        res = subprocess.run(["netsh", "int", "tcp", "show", "global"], capture_output=True, text=True, encoding="utf-8", errors="ignore")
-        if res.returncode != 0:
+        res = subprocess.run(
+            ["netsh", "int", "tcp", "show", "global"],
+            capture_output=True,
+            creationflags=_NO_WINDOW
+        )
+        if res.returncode != 0 or not res.stdout:
             return {}
+
+        # Консольный netsh на русской Windows может выводить в cp866 или utf-8
+        text = ""
+        for enc in ("utf-8", "cp866", "cp1251"):
+            try:
+                decoded = res.stdout.decode(enc)
+                if ":" in decoded:
+                    text = decoded
+                    break
+            except Exception:
+                continue
+        if not text:
+            text = res.stdout.decode("utf-8", errors="ignore")
+
         params = {}
-        for line in res.stdout.splitlines():
+        for line in text.splitlines():
             if ":" in line:
                 k, v = line.split(":", 1)
                 k = k.strip().lower()
                 v = v.strip().lower()
                 params[k] = v
+
+        # Нормализация ключей для русской и английской локалей
+        if "receive window auto-tuning level" not in params:
+            for k, v in list(params.items()):
+                if "auto-tuning" in k or "автонастройк" in k:
+                    params["receive window auto-tuning level"] = v
+                elif "fast open" in k and "fallback" not in k:
+                    params["fast open"] = v
+                elif "ecn" in k:
+                    params["ecn capability"] = v
         return params
     except Exception:
         return {}
@@ -446,11 +694,11 @@ def restore_tcp_stack():
         subprocess.run(["netsh", "int", "tcp", "set", "global", "autotuninglevel=normal"], capture_output=True)
         return True
 
-def install_task_daemon():
-    """
-    Регистрация задачи в Планировщике Windows (Task Scheduler):
-    Автоматический фоновый автопатч при входе в систему без всплывающих окон.
-    """
+def _get_daemon_action_parts():
+    """Возвращает (executable, arguments, working_dir) для задачи Планировщика."""
+    if getattr(sys, "frozen", False):
+        exe = os.path.abspath(sys.executable)
+        return exe, "--daemon-check", os.path.dirname(exe)
     script_path = os.path.abspath(__file__)
     py_exe = sys.executable
     if py_exe.lower().endswith("python.exe"):
@@ -458,43 +706,72 @@ def install_task_daemon():
         runner = pyw if os.path.exists(pyw) else py_exe
     else:
         runner = py_exe
+    return runner, f'"{script_path}" --daemon-check', os.path.dirname(os.path.dirname(script_path))
 
-    cmd_action = f'"{runner}" "{script_path}" --daemon-check'
+def install_task_daemon():
+    """
+    Регистрация задачи в Планировщике Windows (Task Scheduler):
+    - Запуск с RunLevel Highest (/rl HIGHEST), чтобы AntigravityUnlocker.exe (--uac-admin)
+      не падал с ошибкой 0x800702E4 (ERROR_ELEVATION_REQUIRED).
+    - Два триггера: при входе в систему (AtLogOn) + каждые 15 минут.
+    - Бесшумная работа в фоне с записью событий в backups/daemon.log.
+    """
+    exe, args_str, work_dir = _get_daemon_action_parts()
+    exe_esc = exe.replace("'", "''")
+    args_esc = args_str.replace("'", "''")
+    wd_esc = work_dir.replace("'", "''")
 
+    ps_script = f"""
+$ErrorActionPreference = 'Stop'
+$action = New-ScheduledTaskAction -Execute '{exe_esc}' -Argument '{args_esc}' -WorkingDirectory '{wd_esc}'
+$tLogon = New-ScheduledTaskTrigger -AtLogOn
+$tRepeat = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 15)
+$principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Highest
+$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Minutes 5) -MultipleInstances IgnoreNew
+Register-ScheduledTask -TaskName '{TASK_NAME}' -Action $action -Trigger @($tLogon, $tRepeat) -Principal $principal -Settings $settings -Force | Out-Null
+"""
     try:
-        subprocess.run(["schtasks", "/delete", "/tn", TASK_NAME, "/f"], capture_output=True)
-        res = subprocess.run([
-            "schtasks", "/create", "/tn", TASK_NAME,
-            "/tr", cmd_action,
-            "/sc", "ONLOGON",
-            "/f"
-        ], capture_output=True, text=True, errors="ignore")
-
+        res = subprocess.run(
+            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_script],
+            capture_output=True, text=True, encoding="utf-8", errors="ignore",
+            creationflags=_NO_WINDOW
+        )
         if res.returncode == 0:
-            print(f"  [+] Фоновый автопатчер успешно установлен в Планировщик Windows (Задача: {TASK_NAME}, триггер: ONLOGON).")
+            print(f"  [+] Фоновый автопатчер установлен (Задача: {TASK_NAME}, RunLevel: Highest, триггер: Вход + каждые 15 мин).")
             return True
-        else:
-            # Если ONLOGON требует повышенных прав, ставим интервальную задачу
-            res2 = subprocess.run([
+
+        # Fallback через schtasks с обязательным /rl HIGHEST
+        cmd_action = f'"{exe}" {args_str}'
+        subprocess.run(["schtasks", "/delete", "/tn", TASK_NAME, "/f"], capture_output=True, creationflags=_NO_WINDOW)
+        res2 = subprocess.run(
+            [
                 "schtasks", "/create", "/tn", TASK_NAME,
                 "/tr", cmd_action,
-                "/sc", "MINUTE", "/mo", "30",
+                "/sc", "MINUTE", "/mo", "15",
+                "/rl", "HIGHEST",
                 "/f"
-            ], capture_output=True, text=True, errors="ignore")
-            if res2.returncode == 0:
-                print(f"  [+] Фоновый автопатчер установлен с интервалом проверки 30 мин (Задача: {TASK_NAME}).")
-                return True
-            else:
-                print(f"  [-] Ошибка установки в Планировщик задач: {res.stderr or res2.stderr}")
-                return False
+            ],
+            capture_output=True, text=True, errors="ignore",
+            creationflags=_NO_WINDOW
+        )
+        if res2.returncode == 0:
+            print(f"  [+] Фоновый автопатчер установлен через schtasks (Задача: {TASK_NAME}, RunLevel: HIGHEST, каждые 15 мин).")
+            return True
+        else:
+            print(f"  [-] Ошибка установки в Планировщик задач: {res.stderr.strip() or res2.stderr.strip()}")
+            return False
     except Exception as e:
-        print(f"  [-] Исключение при вызове schtasks: {e}")
+        print(f"  [-] Исключение при регистрации задачи Планировщика: {e}")
         return False
 
 def uninstall_task_daemon():
     """Удаление задачи автопатчера из Планировщика Windows."""
     try:
-        res = subprocess.run(["schtasks", "/delete", "/tn", TASK_NAME, "/f"], capture_output=True, text=True, errors="ignore")
+        res = subprocess.run(
+            ["schtasks", "/delete", "/tn", TASK_NAME, "/f"],
+            capture_output=True, text=True, errors="ignore",
+            creationflags=_NO_WINDOW
+        )
         if res.returncode == 0:
             print(f"  [+] Задача {TASK_NAME} успешно удалена из Планировщика Windows.")
             return True
@@ -505,34 +782,92 @@ def uninstall_task_daemon():
         print(f"  [-] Ошибка удаления задачи: {e}")
         return False
 
+def get_daemon_info() -> dict:
+    """Возвращает детальный статус задачи Планировщика (включая проверку ошибки 0x800702E4)."""
+    info = {"installed": False, "last_result": None, "elevation_error": False}
+    try:
+        ps = (
+            f"$t = Get-ScheduledTask -TaskName '{TASK_NAME}' -ErrorAction SilentlyContinue; "
+            f"if ($t) {{ $i = Get-ScheduledTaskInfo -TaskName '{TASK_NAME}' -ErrorAction SilentlyContinue; "
+            f"@{{ installed=$true; last_result=$i.LastTaskResult; run_level=$t.Principal.RunLevel.ToString() }} | ConvertTo-Json -Compress }}"
+        )
+        res = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", ps],
+            capture_output=True, text=True, encoding="utf-8", errors="ignore",
+            creationflags=_NO_WINDOW, timeout=4
+        )
+        out = res.stdout.strip()
+        if out:
+            data = json.loads(out)
+            info["installed"] = bool(data.get("installed"))
+            last_res = data.get("last_result")
+            info["last_result"] = last_res
+            run_level = str(data.get("run_level", "")).lower()
+            # 2147943140 (0x800702E4) или -2147024156 — ошибка нехватки прав при запуске --uac-admin exe
+            if last_res in (2147943140, -2147024156) or (run_level and run_level != "highest"):
+                info["elevation_error"] = True
+            return info
+    except Exception:
+        pass
+
+    try:
+        res = subprocess.run(
+            ["schtasks", "/query", "/tn", TASK_NAME],
+            capture_output=True, text=True, errors="ignore",
+            creationflags=_NO_WINDOW
+        )
+        info["installed"] = (res.returncode == 0)
+    except Exception:
+        pass
+    return info
+
 def get_daemon_status():
     """Проверка регистрации задачи в Планировщике Windows."""
+    return get_daemon_info().get("installed", False)
+
+def _daemon_log(msg: str):
+    """Запись события фонового автопатчера в backups/daemon.log."""
     try:
-        res = subprocess.run(["schtasks", "/query", "/tn", TASK_NAME], capture_output=True, text=True, errors="ignore")
-        return res.returncode == 0
+        os.makedirs(BACKUP_ROOT, exist_ok=True)
+        log_path = os.path.join(BACKUP_ROOT, "daemon.log")
+        ts = time.strftime("%Y-%m-%d %H:%M:%S")
+        with open(log_path, "a", encoding="utf-8") as f:
+            f.write(f"[{ts}] {msg}\n")
     except Exception:
-        return False
+        pass
 
 def check_daemon_updates():
     """
-    Тихий фоновый режим проверки: если Google обновил Antigravity и бинарники стали unpatched,
-    автоматически патчим их и чистим кэш V8.
+    Тихий фоновый режим проверки:
+    1. Убирает зависшие осиротевшие процессы Sidecar / language_server.
+    2. Применяет отложенные патчи (.pending_patch).
+    3. Если Google обновил Antigravity и бинарники стали unpatched — патчит и чистит кэш V8.
+    Все шаги фиксируются в backups/daemon.log.
     """
+    _daemon_log(f"Запуск фоновой проверки автопатчера v{APP_VERSION} (admin={is_admin()})")
+    cleaned = cleanup_orphaned_processes()
+    if cleaned:
+        _daemon_log(f"Завершено осиротевших процессов: {len(cleaned)}")
+
+    apply_pending_patches()
     bins = get_binary_paths()
-    needs_patch = False
+    needs_patch = []
     for b in bins:
         try:
             with open(b, "rb") as f:
                 data = f.read()
             if SIG_INELIGIBLE in data or SIG_HTTPS_PROXY in data:
-                needs_patch = True
-                break
-        except Exception:
-            pass
+                needs_patch.append(os.path.basename(b))
+        except Exception as e:
+            _daemon_log(f"Ошибка чтения {b}: {e}")
 
     if needs_patch:
+        _daemon_log(f"Обнаружены непропатченные файлы: {', '.join(needs_patch)}. Применяем патч...")
         patch_binaries()
         clean_ide_cache()
+        _daemon_log("Автопатч и очистка V8 кэша завершены.")
+    else:
+        _daemon_log(f"Проверка завершена: все {len(bins)} бинарников актуальны и пропатчены.")
 
 def configure_ide_settings(backend_url=DEFAULT_BACKEND_URL):
     app_data = os.environ.get("APPDATA", "")
@@ -629,28 +964,45 @@ def execute_unlock(auto_find_proxy=True, target_ip=None, custom_worker_url=None)
     print("=" * 60)
     return True
 
-def execute_rollback():
+def execute_rollback(remove_daemon=True):
     print("=" * 60)
-    print("ПОЛНЫЙ ОТКАТ ВСЕХ ИЗМЕНЕНИЙ (RESTORE)")
+    print("ПОЛНЫЙ ПАРАЛЛЕЛЬНЫЙ ОТКАТ ВСЕХ ИЗМЕНЕНИЙ (FAST ROLLBACK)")
     print("=" * 60)
 
-    print("\n[1/6] Удаление привязок из hosts и очистка NRPT...")
-    ok, msg = unpin_hosts()
-    print(f"  {msg}")
+    def _step_hosts():
+        ok, msg = unpin_hosts()
+        return f"[hosts] {msg}"
 
-    print("\n[2/6] Откат бинарных патчей...")
-    unpatch_binaries()
+    def _step_binaries():
+        cleanup_orphaned_processes()
+        unpatch_binaries()
+        return "[binaries] Откат бинарных патчей завершён."
 
-    print("\n[3/6] Удаление переменных окружения...")
-    remove_env_vars()
+    def _step_env():
+        remove_env_vars()
+        return "[env] Переменная CLOUD_CODE_URL удалена."
 
-    print("\n[4/6] Восстановление приоритета IPv6...")
-    set_ipv4_priority(False)
+    def _step_net():
+        set_ipv4_priority(False)
+        restore_tcp_stack()
+        return "[net] Приоритет IPv6 и исходный стек TCP восстановлены."
 
-    print("\n[5/6] Восстановление исходного сетевого стека TCP...")
-    restore_tcp_stack()
+    def _step_daemon():
+        if remove_daemon:
+            uninstall_task_daemon()
+            return "[daemon] Фоновая задача автопатчера удалена."
+        return "[daemon] Пропущено."
 
-    print("\n[6/6] Очистка DNS кэша...")
+    steps = [_step_hosts, _step_binaries, _step_env, _step_net, _step_daemon]
+    with ThreadPoolExecutor(max_workers=len(steps)) as executor:
+        futures = [executor.submit(fn) for fn in steps]
+        for fut in as_completed(futures):
+            try:
+                print(f"  [+] {fut.result()}")
+            except Exception as e:
+                print(f"  [-] Ошибка этапа отката: {e}")
+
+    print("\n[*] Очистка DNS кэша...")
     subprocess.run(["ipconfig", "/flushdns"], capture_output=True)
 
     print("\n" + "=" * 60)

@@ -14,20 +14,22 @@ PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
+from tools.version import APP_VERSION
 from tools.unlocker_core import (
     is_admin, execute_unlock, execute_rollback,
     patch_binaries, unpatch_binaries, get_binary_paths,
     clean_ide_cache, tune_tcp_stack, restore_tcp_stack,
     parse_tcp_global, install_task_daemon, uninstall_task_daemon,
-    get_daemon_status, SIG_INELIGIBLE, SIG_INEXIGIBLE,
-    SIG_HTTPS_PROXY, SIG_AG_PROXY
+    get_daemon_status, get_daemon_info, cleanup_orphaned_processes,
+    inspect_binary_cached,
+    SIG_INELIGIBLE, SIG_INEXIGIBLE, SIG_HTTPS_PROXY, SIG_AG_PROXY
 )
 from tools.proxy_manager import (
     find_best_proxy, pin_hosts, unpin_hosts,
     get_current_pinned_ip, PROXIES_POOL, probe_single_host
 )
 from tools.backup_manager import list_backups, restore_backup, create_backup
-from tools.diagnostics import detect_model_activity
+from tools.diagnostics import detect_model_activity, detect_active_vpn
 
 try:
     from mcp.server.fastmcp import FastMCP
@@ -43,19 +45,20 @@ def get_system_status() -> Dict[str, Any]:
     
     bin_status = {}
     for b in binaries:
-        fname = os.path.basename(b)
-        try:
-            with open(b, "rb") as f:
-                data = f.read()
-            inel = data.count(SIG_INELIGIBLE)
-            inex = data.count(SIG_INEXIGIBLE)
-            hproxy = data.count(SIG_HTTPS_PROXY)
-            agproxy = data.count(SIG_AG_PROXY)
-
+        info = inspect_binary_cached(b)
+        fname = info.get("name", os.path.basename(b))
+        if "error" in info:
+            bin_status[fname] = {"error": info["error"]}
+        else:
+            inel = info["ineligible"]
+            inex = info["inexigible"]
+            hproxy = info["https_proxy"]
+            agproxy = info["ag_ls_proxy"]
             bin_status[fname] = {
                 "path": b,
                 "region_patch": "patched" if inex > 0 else "unpatched" if inel > 0 else "unknown",
                 "proxy_var": "AG_LS_PROXY" if agproxy > 0 else "https_proxy" if hproxy > 0 else "unknown",
+                "pending_patch": info.get("pending_patch", False),
                 "counts": {
                     "ineligible": inel,
                     "inexigible": inex,
@@ -63,18 +66,18 @@ def get_system_status() -> Dict[str, Any]:
                     "AG_LS_PROXY": agproxy
                 }
             }
-        except Exception as e:
-            bin_status[fname] = {"error": str(e)}
 
     model_act = detect_model_activity()
     tcp_info = parse_tcp_global()
 
     return {
+        "version": APP_VERSION,
         "is_admin": is_admin(),
         "hosts_pinned_ip": pinned_ip,
         "is_hosts_pinned": pinned_ip is not None,
         "binaries_status": bin_status,
         "model_activity": model_act,
+        "vpn": detect_active_vpn(),
         "tcp_tuning": {
             "autotuninglevel": tcp_info.get("receive window auto-tuning level", "unknown"),
             "fastopen": tcp_info.get("fast open", "unknown"),
@@ -144,6 +147,14 @@ if mcp:
             return "Задача успешно удалена" if ok else "Ошибка удаления задачи"
         else:
             return f"Неизвестное действие: {action}"
+
+    @mcp.tool()
+    def cleanup_orphans() -> str:
+        """Завершить зависшие осиротевшие процессы Antigravity Sidecar SDK / language_server (не трогая активную сессию)."""
+        cleaned = cleanup_orphaned_processes()
+        if not cleaned:
+            return "Зависших осиротевших процессов не обнаружено."
+        return json.dumps({"terminated": [{"pid": pid, "name": name} for pid, name in cleaned]}, indent=2, ensure_ascii=False)
 
     @mcp.tool()
     def list_system_backups() -> str:

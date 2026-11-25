@@ -1,6 +1,6 @@
 <div align="center">
 
-# ⚡ Antigravity Unlocker 2.1
+# ⚡ Antigravity Unlocker 2.4.0
 
 **Системный комплекс избирательной маршрутизации, DNS/Hosts-изоляции, нативного Rust-ядра и бинарного патчинга для работы Google Antigravity IDE, CLI (`agy`), Language Server и моделей Gemini в РФ без глобального VPN.**
 

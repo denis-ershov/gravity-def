@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# Antigravity Unlocker 2.1 - Cross-Platform POSIX / Linux / macOS Shell Script
+# Antigravity Unlocker 2.4.0 - Cross-Platform POSIX / Linux / macOS Shell Script
 # Follows Linux Production Shell Scripting Standards:
 # - Strict mode: set -euo pipefail
 # - Safe trap handling for clean exit
@@ -170,7 +170,7 @@ main() {
     local action="${1:-status}"
 
     printf "${CYAN}============================================================${NC}\n"
-    printf "${CYAN} Antigravity Unlocker 2.1 [POSIX / Linux / macOS Shell]     ${NC}\n"
+    printf "${CYAN} Antigravity Unlocker 2.4.0 [POSIX / Linux / macOS Shell]   ${NC}\n"
     printf "${CYAN}============================================================${NC}\n"
 
     case "${action}" in

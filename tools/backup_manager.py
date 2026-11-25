@@ -3,12 +3,67 @@ import sys
 import shutil
 import json
 import time
+import hashlib
 import subprocess
 from datetime import datetime
 
-BACKUP_ROOT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "backups")
+if getattr(sys, "frozen", False):
+    _APP_ROOT = os.path.dirname(os.path.abspath(sys.executable))
+else:
+    _APP_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+BACKUP_ROOT = os.path.join(_APP_ROOT, "backups")
+JOURNAL_PATH = os.path.join(BACKUP_ROOT, "journal.json")
 
 HOSTS_PATH = os.path.join(os.environ.get("SystemRoot", "C:\\Windows"), "System32", "drivers", "etc", "hosts")
+
+def compute_sha256(filepath: str) -> str:
+    """Поточный расчёт SHA-256 контрольной суммы файла."""
+    h = hashlib.sha256()
+    with open(filepath, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+def load_patch_journal() -> dict:
+    """Загрузка транзакционного журнала патчей (SHA-256 оригиналов и пропатченных версий)."""
+    if not os.path.exists(JOURNAL_PATH):
+        return {}
+    try:
+        with open(JOURNAL_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+def record_patch_journal(file_path: str, orig_sha256: str, patched_sha256: str) -> None:
+    """Фиксация транзакции патчинга в journal.json."""
+    os.makedirs(BACKUP_ROOT, exist_ok=True)
+    journal = load_patch_journal()
+    norm_key = os.path.normpath(file_path).lower()
+    journal[norm_key] = {
+        "path": file_path,
+        "orig_sha256": orig_sha256,
+        "patched_sha256": patched_sha256,
+        "updated_at": datetime.now().isoformat(),
+    }
+    try:
+        with open(JOURNAL_PATH, "w", encoding="utf-8") as f:
+            json.dump(journal, f, indent=2, ensure_ascii=False)
+    except Exception as e:
+        print(f"[-] Ошибка записи journal.json: {e}")
+
+def clear_journal_entry(file_path: str) -> None:
+    """Удаление записи из транзакционного журнала после чистого отката."""
+    journal = load_patch_journal()
+    norm_key = os.path.normpath(file_path).lower()
+    if norm_key in journal:
+        del journal[norm_key]
+        try:
+            with open(JOURNAL_PATH, "w", encoding="utf-8") as f:
+                json.dump(journal, f, indent=2, ensure_ascii=False)
+        except Exception:
+            pass
 
 def get_target_files():
     local_app = os.environ.get("LOCALAPPDATA", "")
@@ -49,7 +104,8 @@ def create_backup(label="auto"):
                 manifest["files"][key] = {
                     "original_path": path,
                     "backup_file": dest_name,
-                    "size": os.path.getsize(path)
+                    "size": os.path.getsize(path),
+                    "sha256": compute_sha256(path),
                 }
             except Exception as e:
                 print(f"[-] Ошибка бэкапа {key} ({path}): {e}")
@@ -109,11 +165,23 @@ def restore_backup(backup_path=None):
     subprocess.run(["taskkill", "/F", "/IM", "language_server_windows_x64.exe"], capture_output=True)
     time.sleep(0.5)
 
+    journal = load_patch_journal()
+
     for key, info in manifest.get("files", {}).items():
         orig_path = info["original_path"]
         bak_file = os.path.join(backup_path, info["backup_file"])
         if os.path.exists(bak_file):
             try:
+                # Защита от даунгрейда: если это бинарный .exe и Google его обновил, не перезаписываем старым бэкапом
+                if orig_path.lower().endswith(".exe") and os.path.exists(orig_path):
+                    norm_key = os.path.normpath(orig_path).lower()
+                    j_entry = journal.get(norm_key)
+                    if j_entry:
+                        cur_hash = compute_sha256(orig_path)
+                        if cur_hash not in (j_entry.get("patched_sha256"), j_entry.get("orig_sha256")):
+                            print(f"  [!] Пропуск {os.path.basename(orig_path)}: файл был обновлён Google (SHA-256 не совпадает с журналом). Используйте in-place unpatch.")
+                            continue
+
                 os.makedirs(os.path.dirname(orig_path), exist_ok=True)
                 shutil.copy2(bak_file, orig_path)
                 print(f"  [+] Восстановлен: {orig_path}")

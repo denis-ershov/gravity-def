@@ -1,7 +1,7 @@
 @echo off
 chcp 65001 >nul
 cd /d "%~dp0"
-title Antigravity Unlocker 2.1
+title Antigravity Unlocker 2.4.0
 
 :: Проверка прав Администратора
 net session >nul 2>&1
@@ -12,7 +12,7 @@ if %errorlevel% neq 0 (
 )
 
 echo ============================================================
-echo   Antigravity Unlocker 2.1 (Запуск от Администратора)
+echo   Antigravity Unlocker 2.4.0 (Запуск от Администратора)
 echo ============================================================
 echo [*] Инициализация графической панели управления...
 

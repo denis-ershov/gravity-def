@@ -25,9 +25,16 @@ SNI_HOSTS = [
     "cloudcode-pa.googleapis.com",
     "generativelanguage.googleapis.com",
     "daily-cloudcode-pa.googleapis.com",
+    "aicode.googleapis.com",
     "antigravity-unleash.goog",
     "antigravity.google"
 ]
+
+DIRECT_GOOGLE_PREFIXES = ("172.217.", "142.250.", "216.58.", "173.194.", "74.125.", "64.233.")
+
+def is_direct_google_ip(ip: str) -> bool:
+    """Проверяет, является ли IP прямым адресом Google (риск passthrough-утечки в РФ)."""
+    return any(ip.startswith(p) for p in DIRECT_GOOGLE_PREFIXES)
 
 PINNED_HOSTS = [
     "cloudcode-pa.googleapis.com",
@@ -46,22 +53,52 @@ HOSTS_PATH = os.path.join(os.environ.get("SystemRoot", "C:\\Windows"), "System32
 BEGIN_MARKER = "# === ANTIGRAVITY_UNLOCKER_PIN_START ==="
 END_MARKER = "# === ANTIGRAVITY_UNLOCKER_PIN_END ==="
 
-def probe_single_host(ip, host_name, timeout=2.5):
-    """Проверка TCP соединения и валидности TLS 443 рукопожатия с указанным SNI."""
+_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
+
+FAILURE_STAGE_ADVICE = {
+    "TCP": "Нет TCP-подключения к узлу (порт 443). Проверьте интернет или отключите блокирующий фаервол/VPN.",
+    "TLS": "Обрыв TLS-рукопожатия (RST/таймаут). Провайдер или VPN сбрасывает соединение — попробуйте другой узел.",
+    "CERTIFICATE": "Сертификат Google не прошёл проверку (возможна MITM-подмена корпоративным прокси/антивирусом).",
+    "HTTP_5XX": "Узел отвечает ошибкой HTTP 5xx (перегружен или отключён). Переключаемся на резервный узел.",
+}
+
+def probe_single_host(ip, host_name, timeout=2.5, check_http=True):
+    """
+    Многоступенчатая проверка узла: TCP -> TLS 443 -> Сертификат -> HTTP (не 5xx).
+    Возвращает (ok, latency_ms, error_str).
+    """
     t0 = time.time()
     try:
         ctx = ssl.create_default_context()
         with socket.create_connection((ip, 443), timeout=timeout) as sock:
             with ctx.wrap_socket(sock, server_hostname=host_name) as ssock:
                 _ = ssock.getpeercert()
+                if check_http:
+                    req = f"HEAD / HTTP/1.1\r\nHost: {host_name}\r\nConnection: close\r\nUser-Agent: AntigravityUnlocker/2.4\r\n\r\n"
+                    ssock.sendall(req.encode("ascii"))
+                    ssock.settimeout(timeout)
+                    resp = ssock.recv(256).decode("ascii", errors="ignore")
+                    first_line = resp.splitlines()[0] if resp else ""
+                    # 2xx / 3xx / 4xx (например 404 на корневом "/") означает, что Google Edge ответил живо!
+                    # Только 502/503/504/500 означает поломку прокси-узла.
+                    if first_line.startswith("HTTP/"):
+                        parts = first_line.split()
+                        if len(parts) >= 2 and parts[1].isdigit() and int(parts[1]) >= 500:
+                            return False, 9999, f"HTTP_5XX: {first_line}"
                 latency = (time.time() - t0) * 1000
                 return True, latency, None
+    except ssl.SSLCertVerificationError as e:
+        return False, 9999, f"CERTIFICATE: {e}"
+    except ssl.SSLError as e:
+        return False, 9999, f"TLS: {e}"
     except socket.timeout:
-        return False, 9999, "Timeout"
+        return False, 9999, "TCP: Timeout"
     except ConnectionResetError as e:
-        return False, 9999, f"RST 10054 ({e})"
+        return False, 9999, f"TLS: RST 10054 ({e})"
+    except OSError as e:
+        return False, 9999, f"TCP: {e}"
     except Exception as e:
-        return False, 9999, str(e)
+        return False, 9999, f"TLS: {e}"
 
 def probe_proxy_node(node, timeout=2.5):
     """Многопоточная проверка одного узла по всем ключевым доменам Antigravity."""
@@ -96,19 +133,29 @@ def probe_proxy_node(node, timeout=2.5):
         "errors": errors
     }
 
-def find_best_proxy(verbose=True, timeout=2.0):
-    """Сканирование всего пула и выбор самого быстрого и полностью здорового узла."""
+def find_best_proxy(verbose=True, timeout=2.0, allow_retry=True):
+    """
+    Сканирование всего пула (TCP -> TLS -> Сертификат -> HTTP non-5xx) и выбор лучшего узла.
+    При временном сбое всех узлов выполняет вторую попытку через 3 секунды (подход vezlin1 v3.0.0).
+    """
     if verbose:
-        print("[+] Сканирование пула зарубежных SNI-прокси серверов...")
-    
-    results = []
-    with concurrent.futures.ThreadPoolExecutor(max_workers=len(PROXIES_POOL)) as executor:
-        futures = [executor.submit(probe_proxy_node, p, timeout) for p in PROXIES_POOL]
-        for f in concurrent.futures.as_completed(futures):
-            results.append(f.result())
+        print("[+] Сканирование пула зарубежных SNI-прокси серверов (TCP + TLS + HTTP)...")
 
-    # Сортировка: сначала с максимальным числом успешных хостов, затем по минимальному пингу
-    results.sort(key=lambda x: (-x["passed_count"], x["avg_latency"]))
+    def _scan_once():
+        res_list = []
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(PROXIES_POOL)) as executor:
+            futures = [executor.submit(probe_proxy_node, p, timeout) for p in PROXIES_POOL]
+            for f in concurrent.futures.as_completed(futures):
+                res_list.append(f.result())
+        res_list.sort(key=lambda x: (-x["passed_count"], x["avg_latency"]))
+        return res_list
+
+    results = _scan_once()
+    if results[0]["passed_count"] == 0 and allow_retry:
+        if verbose:
+            print("  [!] Ни один узел не ответил с первой попытки. Повторная проверка через 3 сек...")
+        time.sleep(3.0)
+        results = _scan_once()
 
     if verbose:
         for r in results:
@@ -119,11 +166,19 @@ def find_best_proxy(verbose=True, timeout=2.0):
     best = results[0]
     if best["passed_count"] > 0:
         if verbose:
-            print(f"\n[+] Выбран оптимальный узел: {best['name']} ({best['ip']}) с задержкой {best['avg_latency']:.0f} ms")
+            print(f"[+] Выбран лучший рабочий узел: {best['name']} ({best['ip']}) — {best['avg_latency']:.0f} ms")
         return best["ip"]
-    
-    # Резервный надежный адрес по умолчанию
-    return "94.130.180.225"
+
+    # Классификация причины обрыва с советом пользователю
+    if verbose:
+        all_errs = [e for r in results for e in r.get("errors", [])]
+        stage = "TCP"
+        for s in ("HTTP_5XX", "CERTIFICATE", "TLS", "TCP"):
+            if any(s in e for e in all_errs):
+                stage = s
+                break
+        print(f"  [-] Все узлы недоступны (этап: {stage}). Совет: {FAILURE_STAGE_ADVICE.get(stage, '')}")
+    return PROXIES_POOL[0]["ip"]
 
 def clean_leaking_nrpt_rules():
     """
@@ -253,6 +308,26 @@ class ProxyWatchdog:
         self.running = False
         self.thread = None
         self.consecutive_failures = 0
+        self._last_vpn_state = None
+
+    def _check_vpn_transition(self):
+        """Отслеживает включение/выключение VPN и сбрасывает DNS-кэш при смене маршрута."""
+        try:
+            from tools.diagnostics import detect_active_vpn
+            vpn = detect_active_vpn()
+            active = bool(vpn.get("active"))
+            if self._last_vpn_state is None:
+                self._last_vpn_state = active
+                return False
+            if active != self._last_vpn_state:
+                self._last_vpn_state = active
+                state_str = "ВКЛЮЧЁН" if active else "ВЫКЛЮЧЕН"
+                self.log(f"[*] Обнаружено изменение состояния VPN ({state_str}). Сброс DNS-кэша и перепроверка маршрута...")
+                subprocess.run(["ipconfig", "/flushdns"], capture_output=True, creationflags=_NO_WINDOW)
+                return True
+        except Exception:
+            pass
+        return False
 
     def log(self, message):
         if self.log_callback:
@@ -266,7 +341,7 @@ class ProxyWatchdog:
         self.running = True
         self.thread = threading.Thread(target=self._run_loop, daemon=True)
         self.thread.start()
-        self.log("Служба активного мониторинга (Auto-Failover Watchdog) запущена.")
+        self.log("Служба активного мониторинга (Auto-Failover + VPN Watchdog) запущена.")
 
     def stop(self):
         self.running = False
@@ -274,22 +349,24 @@ class ProxyWatchdog:
 
     def _run_loop(self):
         while self.running:
+            vpn_changed = self._check_vpn_transition()
             current_ip = get_current_pinned_ip()
             if current_ip:
-                # Проверяем ключевой стриминговый хост
+                # Проверяем ключевой стриминговый хост (TCP + TLS + HTTP)
                 ok, lat, err = probe_single_host(current_ip, "cloudcode-pa.googleapis.com", timeout=2.5)
                 if not ok:
-                    # Повторная быстрая перепроверка
-                    time.sleep(1.0)
+                    time.sleep(1.5)
                     ok, lat, err = probe_single_host(current_ip, "cloudcode-pa.googleapis.com", timeout=2.5)
 
                 if ok:
+                    if vpn_changed:
+                        self.log(f"[+] После смены VPN узел {current_ip} доступен ({lat:.0f} ms).")
                     self.consecutive_failures = 0
                 else:
                     self.consecutive_failures += 1
-                    self.log(f"[!] Сбой текущего узла {current_ip} (Ошибка: {err}). Неудач подряд: {self.consecutive_failures}")
+                    self.log(f"[!] Сбой текущего узла {current_ip} ({err}). Неудач подряд: {self.consecutive_failures}")
 
-                    if self.consecutive_failures >= 2:
+                    if self.consecutive_failures >= 2 or vpn_changed:
                         self.log("[*] Инициирован авто-переход (Failover) на резервный живой узел...")
                         new_ip = find_best_proxy(verbose=False, timeout=2.0)
                         if new_ip and new_ip != current_ip:
