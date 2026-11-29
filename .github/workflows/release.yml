@@ -1,0 +1,124 @@
+name: Build & Publish Release (Windows + macOS)
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build Windows (x64)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build Rust CLI (gravity-cli.exe)
+        shell: pwsh
+        run: |
+          Push-Location crates/gravity-cli
+          cargo build --release
+          Pop-Location
+
+      - name: Build Windows GUI (AntigravityUnlocker.exe)
+        shell: pwsh
+        run: |
+          python -m pip install --quiet --upgrade pyinstaller psutil
+          python -m PyInstaller --noconfirm --clean --onefile --windowed --uac-admin `
+            --name AntigravityUnlocker --distpath dist/windows --paths . `
+            --hidden-import=psutil `
+            --hidden-import=tools.version `
+            --hidden-import=tools.gui_app `
+            --hidden-import=tools.unlocker_core `
+            --hidden-import=tools.proxy_manager `
+            --hidden-import=tools.backup_manager `
+            --hidden-import=tools.diagnostics `
+            --hidden-import=tools.pin_hosts `
+            --hidden-import=tools.github_publisher `
+            gui.py
+          Copy-Item crates/gravity-cli/target/release/gravity-cli.exe dist/windows/gravity-cli.exe
+          Compress-Archive -Path dist/windows/AntigravityUnlocker.exe, dist/windows/gravity-cli.exe -DestinationPath dist/windows/AntigravityUnlocker-Windows-x64.zip -Force
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-x64
+          path: |
+            dist/windows/AntigravityUnlocker.exe
+            dist/windows/AntigravityUnlocker-Windows-x64.zip
+
+  build-macos:
+    name: Build macOS (${{ matrix.arch }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            arch: arm64
+          - os: macos-15-intel
+            arch: x86_64
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12 (with Tkinter)
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build AntigravityUnlocker.app & gravity-cli
+        run: |
+          chmod +x scripts/build_macos_app.sh Запустить_Анлокер_macOS.command
+          ./scripts/build_macos_app.sh
+
+      - name: Package macOS ZIP archive
+        run: |
+          cd dist/macos
+          zip -r "AntigravityUnlocker-macOS-${{ matrix.arch }}.zip" AntigravityUnlocker.app "gravity-cli-macos-${{ matrix.arch }}"
+
+      - name: Upload macOS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-macos-${{ matrix.arch }}
+          path: dist/macos/AntigravityUnlocker-macOS-${{ matrix.arch }}.zip
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-windows, build-macos]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-files
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd release-files
+          sha256sum * > SHA256SUMS.txt
+          ls -lh
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: release-files/*
