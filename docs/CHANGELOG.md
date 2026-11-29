@@ -6,6 +6,29 @@
 
 ---
 
+## [2.5.0] — 2026-11-29
+
+### 🍏 Полноценная поддержка macOS (Apple Silicon & Intel) и улучшения по аудиту 4 референсов
+
+#### 📋 Список изменённых и созданных файлов:
+* `research/antigravity-unlocker/` — Добавлен 4-й референс (`Asalio123/antigravity-unlocker v3.0.0`, Go), обновлены `vezlin1 v3.1.0`, `confeden v2.36.0.4`, `agy-unlock` (`bdefb23`).
+* `tools/version.py` — Версия синхронизирована до `2.5.0`.
+* `tools/unlocker_core.py` —
+  - Полноценная поддержка **macOS (`darwin`)**: поиск `/Applications/Antigravity.app`, `Antigravity IDE.app`, `~/Applications/...`, `~/.gemini/bin/agy`, `/opt/homebrew/bin/agy`.
+  - Автоматическая ad-hoc переподпись `resign_macos_binary()` (`xattr -d com.apple.quarantine` + `codesign --force --sign -` + переподпись `.app` бандла) и подсказка про *App Management* при `EPERM`.
+  - Строгий фильтр `_is_valid_target_binary()` — исключены служебные `agy-desktop-rtc` и `agy-helper` (фикс из `vezlin1 v3.1.0` для Antigravity 2.35–2.36+).
+  - Поддержка macOS `launchd` LaunchAgent (`~/Library/LaunchAgents/com.antigravity.unlocker.daemon.plist`, Вход + каждые 15 мин).
+  - Очистка V8-кэша macOS (`~/Library/Application Support/Antigravity*/CachedData`).
+* `tools/backup_manager.py` — На macOS бэкапы хранятся строго в `~/Library/Application Support/AntigravityUnlocker/backups` (никогда внутри `.app` бандла, чтобы не нарушать подпись).
+* `tools/proxy_manager.py` — Кросс-платформенный `HOSTS_PATH` (`/etc/hosts` на macOS/Linux), `flush_os_dns_cache()` (`dscacheutil -flushcache` + `killall -HUP mDNSResponder`), безопасная запись `hosts` со снятием Read-Only атрибута, расширенные точные CIDR-блоки Google Front End + FakeIP (`198.18.0.0/15`).
+* `tools/diagnostics.py` — Добавлен поиск macOS логов `~/Library/Application Support/Antigravity*/logs/language_server.log`.
+* `crates/gravity-cli/` — Версия `2.5.0`, кросс-платформенный поиск бинарников (Windows/macOS/Linux), фильтр `desktop-rtc`/`helper`, автоматический `codesign` на macOS и очистка кэша macOS/Linux.
+* `Запустить_Анлокер_macOS.command` — 1-клик лаунчер GUI/CLI для macOS из Finder.
+* `scripts/build_macos_app.sh` — Локальный сборщик нативного `AntigravityUnlocker.app` + `gravity-cli` на macOS.
+* `.github/workflows/build-macos.yml` — Автоматическая CI-сборка `AntigravityUnlocker-macOS-arm64.zip` и `x86_64.zip` в GitHub Actions.
+
+---
+
 ## [2.4.0] — 2026-11-25
 
 ### ✨ Крупное обновление архитектуры и UX (по итогам аудита `vezlin1 v3.0.0` и `confeden v2.35.0`)

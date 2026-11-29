@@ -7,15 +7,26 @@ import hashlib
 import subprocess
 from datetime import datetime
 
-if getattr(sys, "frozen", False):
-    _APP_ROOT = os.path.dirname(os.path.abspath(sys.executable))
+if sys.platform == "darwin":
+    # На macOS бэкапы хранятся строго в ~/Library/Application Support (никогда внутри .app бандла!)
+    BACKUP_ROOT = os.path.join(os.path.expanduser("~"), "Library", "Application Support", "AntigravityUnlocker", "backups")
+    HOSTS_PATH = "/etc/hosts"
+elif sys.platform == "win32":
+    if getattr(sys, "frozen", False):
+        _APP_ROOT = os.path.dirname(os.path.abspath(sys.executable))
+    else:
+        _APP_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    BACKUP_ROOT = os.path.join(_APP_ROOT, "backups")
+    HOSTS_PATH = os.path.join(os.environ.get("SystemRoot", "C:\\Windows"), "System32", "drivers", "etc", "hosts")
 else:
-    _APP_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if getattr(sys, "frozen", False):
+        _APP_ROOT = os.path.dirname(os.path.abspath(sys.executable))
+    else:
+        _APP_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    BACKUP_ROOT = os.path.join(_APP_ROOT, "backups")
+    HOSTS_PATH = "/etc/hosts"
 
-BACKUP_ROOT = os.path.join(_APP_ROOT, "backups")
 JOURNAL_PATH = os.path.join(BACKUP_ROOT, "journal.json")
-
-HOSTS_PATH = os.path.join(os.environ.get("SystemRoot", "C:\\Windows"), "System32", "drivers", "etc", "hosts")
 
 def compute_sha256(filepath: str) -> str:
     """Поточный расчёт SHA-256 контрольной суммы файла."""

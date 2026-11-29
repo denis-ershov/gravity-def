@@ -12,8 +12,8 @@ mod tcp_tune;
 
 #[derive(Parser)]
 #[command(name = "gravity-cli")]
-#[command(about = "High-performance native Rust core for Antigravity Unlocker 2.4.0", long_about = None)]
-#[command(version = "2.4.0")]
+#[command(about = "High-performance native Rust core for Antigravity Unlocker 2.5.0", long_about = None)]
+#[command(version = "2.5.0")]
 struct Cli {
     #[command(subcommand)]
     command: Option<Commands>,
@@ -117,7 +117,7 @@ async fn main() -> Result<()> {
     let is_json_status = matches!(cmd, Commands::Status { json: true });
     if !is_json_status {
         println!("{}", "============================================================".cyan());
-        println!("{}", " Antigravity Unlocker 2.4.0 [Native Rust Core Engine]      ".cyan().bold());
+        println!("{}", " Antigravity Unlocker 2.5.0 [Native Rust Core Engine]      ".cyan().bold());
         println!("{}", "============================================================".cyan());
     }
 
@@ -152,7 +152,7 @@ async fn main() -> Result<()> {
 
             if json {
                 let report = StatusReport {
-                    version: "2.4.0".to_string(),
+                    version: "2.5.0".to_string(),
                     binaries: bin_reports,
                     hosts_pinned_count: pinned_count,
                     hosts_pinned_ip: ip_opt,

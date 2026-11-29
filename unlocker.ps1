@@ -1,4 +1,4 @@
-# Antigravity Unlocker 2.4.0 - PowerShell Native Management Script
+# Antigravity Unlocker 2.5.0 - PowerShell Native Management Script
 # Compliant with PowerShell Windows strict engineering rules:
 # - No unicode/emojis (ASCII markers only: [+], [-], [*], [OK])
 # - Parenthesized cmdlet logical comparisons
@@ -52,7 +52,7 @@ if (-not (Get-Command "python" -ErrorAction SilentlyContinue)) {
 }
 
 Write-Host "============================================================" -ForegroundColor Cyan
-Write-Host " Antigravity Unlocker 2.4.0 [PowerShell Orchestrator]" -ForegroundColor Cyan
+Write-Host " Antigravity Unlocker 2.5.0 [PowerShell Orchestrator]" -ForegroundColor Cyan
 Write-Host "============================================================" -ForegroundColor Cyan
 
 switch ($Action) {

@@ -1,8 +1,10 @@
 import os
 import sys
+import stat
 import socket
 import ssl
 import time
+import ipaddress
 import subprocess
 import threading
 import concurrent.futures
@@ -30,11 +32,41 @@ SNI_HOSTS = [
     "antigravity.google"
 ]
 
-DIRECT_GOOGLE_PREFIXES = ("172.217.", "142.250.", "216.58.", "173.194.", "74.125.", "64.233.")
+# Точные CIDR-сети прямого Google Front End + FakeIP (подход vezlin1 v3.1.0 + Asalio123 v3.0.0)
+DIRECT_GOOGLE_NETS = tuple(ipaddress.ip_network(cidr) for cidr in (
+    "172.217.0.0/16",
+    "142.250.0.0/15",
+    "216.58.192.0/19",
+    "173.194.0.0/16",
+    "74.125.0.0/16",
+    "64.233.160.0/19",
+    "108.177.0.0/17",
+    "209.85.128.0/17",
+    "172.253.0.0/16",
+    "192.178.0.0/15",
+    "198.18.0.0/15",  # FakeIP диапазон VPN (Clash/sing-box)
+))
 
 def is_direct_google_ip(ip: str) -> bool:
-    """Проверяет, является ли IP прямым адресом Google (риск passthrough-утечки в РФ)."""
-    return any(ip.startswith(p) for p in DIRECT_GOOGLE_PREFIXES)
+    """Проверяет, является ли IP прямым адресом Google или FakeIP (риск passthrough-утечки в РФ)."""
+    try:
+        addr = ipaddress.ip_address(ip)
+        return any(addr in net for net in DIRECT_GOOGLE_NETS)
+    except ValueError:
+        return False
+
+def flush_os_dns_cache() -> None:
+    """Кросс-платформенная очистка системного DNS-кэша (Windows / macOS / Linux)."""
+    try:
+        if sys.platform == "win32":
+            subprocess.run(["ipconfig", "/flushdns"], capture_output=True, creationflags=_NO_WINDOW)
+        elif sys.platform == "darwin":
+            subprocess.run(["dscacheutil", "-flushcache"], capture_output=True)
+            subprocess.run(["killall", "-HUP", "mDNSResponder"], capture_output=True)
+        else:
+            subprocess.run(["resolvectl", "flush-caches"], capture_output=True)
+    except Exception:
+        pass
 
 PINNED_HOSTS = [
     "cloudcode-pa.googleapis.com",
@@ -49,7 +81,10 @@ PINNED_HOSTS = [
     "aicode.googleapis.com"
 ]
 
-HOSTS_PATH = os.path.join(os.environ.get("SystemRoot", "C:\\Windows"), "System32", "drivers", "etc", "hosts")
+if sys.platform == "win32":
+    HOSTS_PATH = os.path.join(os.environ.get("SystemRoot", "C:\\Windows"), "System32", "drivers", "etc", "hosts")
+else:
+    HOSTS_PATH = "/etc/hosts"
 BEGIN_MARKER = "# === ANTIGRAVITY_UNLOCKER_PIN_START ==="
 END_MARKER = "# === ANTIGRAVITY_UNLOCKER_PIN_END ==="
 
@@ -182,9 +217,10 @@ def find_best_proxy(verbose=True, timeout=2.0, allow_retry=True):
 
 def clean_leaking_nrpt_rules():
     """
-    Удаление опасных правил NRPT (включая 111.88.96.50, comss и старые правила AG_UNLOCKER),
-    чтобы исключить каскадную утечку запросов в прямой российский IP при таймаутах.
+    Удаление опасных правил NRPT (только для Windows).
     """
+    if sys.platform != "win32":
+        return True
     ps_cmd = """
     Get-DnsClientNrptRule -ErrorAction SilentlyContinue | 
         Where-Object { 
@@ -197,10 +233,32 @@ def clean_leaking_nrpt_rules():
     Clear-DnsClientCache;
     """
     try:
-        res = subprocess.run(["powershell", "-NoProfile", "-Command", ps_cmd], capture_output=True, text=True)
+        res = subprocess.run(["powershell", "-NoProfile", "-Command", ps_cmd], capture_output=True, text=True, creationflags=_NO_WINDOW)
         return res.returncode == 0
     except Exception:
         return False
+
+def _write_hosts_safe(new_content: str) -> None:
+    """Атомарная запись hosts с временным снятием атрибута Read-Only (Windows)."""
+    was_readonly = False
+    if os.path.exists(HOSTS_PATH):
+        try:
+            mode = os.stat(HOSTS_PATH).st_mode
+            if not (mode & stat.S_IWRITE):
+                was_readonly = True
+                os.chmod(HOSTS_PATH, mode | stat.S_IWRITE)
+        except Exception:
+            pass
+    try:
+        with open(HOSTS_PATH, "w", encoding="utf-8") as f:
+            f.write(new_content)
+    finally:
+        if was_readonly:
+            try:
+                mode = os.stat(HOSTS_PATH).st_mode
+                os.chmod(HOSTS_PATH, mode & ~stat.S_IWRITE)
+            except Exception:
+                pass
 
 def pin_hosts(ip="94.130.180.225"):
     """Закрепление хостов Antigravity/Gemini в системном файле hosts."""
@@ -231,14 +289,13 @@ def pin_hosts(ip="94.130.180.225"):
 
     new_content = "\n".join(lines)
     try:
-        with open(HOSTS_PATH, "w", encoding="utf-8") as f:
-            f.write(new_content)
-        # Очистка опасных NRPT правил и сброс кэша
+        _write_hosts_safe(new_content)
         clean_leaking_nrpt_rules()
-        subprocess.run(["ipconfig", "/flushdns"], capture_output=True)
+        flush_os_dns_cache()
         return True, f"Хосты успешно привязаны к {ip} (DNS кэш очищен)"
     except PermissionError:
-        return False, "Отказано в доступе (требуются права Администратора)"
+        hint = "sudo" if sys.platform != "win32" else "права Администратора"
+        return False, f"Отказано в доступе (требуются {hint} для записи в {HOSTS_PATH})"
     except Exception as e:
         return False, f"Ошибка записи hosts: {e}"
 

@@ -193,6 +193,14 @@ def get_candidate_log_paths():
                 if str(p) not in logs:
                     logs.append(str(p))
 
+    # 4. macOS логи (~/Library/Application Support/Antigravity*)
+    if sys.platform == "darwin":
+        mac_sup = user_home / "Library" / "Application Support"
+        for app_dir in ("Antigravity", "Antigravity IDE"):
+            mac_ls = mac_sup / app_dir / "logs" / "language_server.log"
+            if mac_ls.is_file() and str(mac_ls) not in logs:
+                logs.append(str(mac_ls))
+
     return logs
 
 _LS_REFUSAL_RE = re.compile(r"user location is not supported|unsupported_location|location_not_eligible|reason=ineligible", re.I)

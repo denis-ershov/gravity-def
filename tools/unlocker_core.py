@@ -38,13 +38,19 @@ SIG_AG_PROXY    = b"AG_LS_PROXY" # 11 bytes
 
 def is_admin():
     try:
-        return ctypes.windll.shell32.IsUserAnAdmin() != 0
+        if sys.platform == "win32":
+            return ctypes.windll.shell32.IsUserAnAdmin() != 0
+        return os.geteuid() == 0
     except Exception:
         return False
 
 def elevate_process(args=None):
     if is_admin():
         return True
+
+    if sys.platform != "win32":
+        print("[!] На macOS / Linux для записи в /etc/hosts запустите скрипт через sudo.")
+        return False
     
     params = " ".join([f'"{a}"' for a in (args if args is not None else sys.argv[1:])])
     executable = sys.executable
@@ -69,6 +75,45 @@ def elevate_process(args=None):
     else:
         print("[-] Пользователь отклонил запрос прав Администратора.")
         return False
+
+_EXCLUDED_BINARY_NAMES = {"agy-desktop-rtc", "agy-desktop-rtc.exe", "agy-helper", "agy-helper.exe"}
+
+def _is_valid_target_binary(path: str) -> bool:
+    """Фильтр целей патчинга: исключает служебные agy-desktop-rtc / agy-helper (vezlin1 v3.1.0)."""
+    base = os.path.basename(path).lower()
+    if base in _EXCLUDED_BINARY_NAMES or "desktop-rtc" in base or "helper" in base:
+        return False
+    return base in ("agy", "agy.exe", "language_server", "language_server.exe") or base.startswith("language_server_")
+
+def resign_macos_binary(bpath: str) -> None:
+    """
+    Критично для macOS (особенно Apple Silicon arm64):
+    1. Снимает карантин com.apple.quarantine.
+    2. Переподписывает бинарник ad-hoc (codesign --force --sign -).
+    3. Если бинарник находится внутри .app бандла, переподписывает сам .app (codesign --force --deep --sign -).
+    """
+    if sys.platform != "darwin":
+        return
+    try:
+        subprocess.run(["xattr", "-d", "com.apple.quarantine", bpath], capture_output=True)
+        res = subprocess.run(["codesign", "--force", "--sign", "-", bpath], capture_output=True, text=True)
+        if res.returncode == 0:
+            print(f"  [+] macOS codesign: {os.path.basename(bpath)} переподписан (ad-hoc).")
+        else:
+            print(f"  [!] macOS codesign ({os.path.basename(bpath)}): {res.stderr.strip()}")
+
+        # Если файл внутри .app бандла — переподписываем и сам бандл
+        parts = Path(bpath).parts
+        for i, part in enumerate(parts):
+            if part.endswith(".app"):
+                app_bundle = str(Path(*parts[: i + 1]))
+                subprocess.run(["xattr", "-dr", "com.apple.quarantine", app_bundle], capture_output=True)
+                res_app = subprocess.run(["codesign", "--force", "--deep", "--sign", "-", app_bundle], capture_output=True, text=True)
+                if res_app.returncode == 0:
+                    print(f"  [+] macOS codesign: бандл {part} переподписан (ad-hoc).")
+                break
+    except Exception as e:
+        print(f"  [!] Ошибка macOS codesign: {e}")
 
 def get_binary_paths():
     """
@@ -163,20 +208,44 @@ def get_binary_paths():
                     if f.lower() in ("language_server.exe", "language_server_windows_x64.exe", "agy.exe"):
                         candidate_paths.append(os.path.join(root, f))
 
+    # macOS пути (/Applications, ~/Applications, ~/.gemini/bin, Homebrew)
+    if sys.platform == "darwin":
+        home = str(Path.home())
+        mac_roots = [
+            "/Applications/Antigravity.app/Contents/Resources",
+            "/Applications/Antigravity IDE.app/Contents/Resources",
+            os.path.join(home, "Applications", "Antigravity.app", "Contents", "Resources"),
+            os.path.join(home, "Applications", "Antigravity IDE.app", "Contents", "Resources"),
+        ]
+        for mr in mac_roots:
+            if os.path.isdir(mr):
+                for p in Path(mr).glob("**/language_server*"):
+                    candidate_paths.append(str(p))
+                for p in Path(mr).glob("**/agy"):
+                    candidate_paths.append(str(p))
+        candidate_paths.extend([
+            os.path.join(home, ".gemini", "bin", "agy"),
+            os.path.join(home, ".gemini", "bin", "language_server"),
+            os.path.join(home, ".antigravity", "bin", "agy"),
+            os.path.join(home, ".antigravity", "bin", "language_server"),
+            "/opt/homebrew/bin/agy",
+            "/usr/local/bin/agy",
+        ])
+
     # shutil.which
     for tool_name in ("language_server", "agy"):
         w = shutil.which(tool_name)
         if w:
-            candidate_paths.append(w)
+            candidate_paths.append(os.path.realpath(w))
 
-    # Дедупликация с сохранением порядка
+    # Дедупликация с сохранением порядка и строгим фильтром (исключаем agy-desktop-rtc / agy-helper)
     found = []
     seen = set()
     for p in candidate_paths:
         if not p:
             continue
         norm = os.path.normpath(p).lower()
-        if os.path.isfile(p) and norm not in seen:
+        if os.path.isfile(p) and _is_valid_target_binary(p) and norm not in seen:
             seen.add(norm)
             found.append(p)
     return found
@@ -477,21 +546,26 @@ def patch_binaries():
                     with open(bpath, "wb") as f:
                         f.write(new_data)
                     sync_agy_sidecar_metadata(bpath, orig_stat, new_data)
+                    resign_macos_binary(bpath)
                     record_patch_journal(bpath, orig_hash, patched_hash)
                     print(f"  [+] {fname}: Успешно пропатчен ({', '.join(changes)}).")
                     patched_any = True
                 except PermissionError:
-                    lockers = find_locking_app_names(bpath)
-                    who = f" ({', '.join(lockers)})" if lockers else ""
-                    print(f"  [!] {fname}: Файл занят запущенным приложением{who}. Закройте его и повторите.")
-                    try:
-                        pending_file = bpath + ".pending_patch"
-                        with open(pending_file, "wb") as pf:
-                            pf.write(new_data)
-                        record_patch_journal(bpath, orig_hash, patched_hash)
-                        print(f"      Создан отложенный патч: {fname}.pending_patch (автоматически применится демоном/перезапуском).")
-                    except Exception as pe:
-                        print(f"      Не удалось создать отложенный патч: {pe}")
+                    if sys.platform == "darwin":
+                        print(f"  [!] {fname}: Нет прав на запись в бандл macOS (EPERM).")
+                        print("      Откройте: Системные настройки -> Конфиденциальность и безопасность -> Управление приложениями и включите доступ для Терминала.")
+                    else:
+                        lockers = find_locking_app_names(bpath)
+                        who = f" ({', '.join(lockers)})" if lockers else ""
+                        print(f"  [!] {fname}: Файл занят запущенным приложением{who}. Закройте его и повторите.")
+                        try:
+                            pending_file = bpath + ".pending_patch"
+                            with open(pending_file, "wb") as pf:
+                                pf.write(new_data)
+                            record_patch_journal(bpath, orig_hash, patched_hash)
+                            print(f"      Создан отложенный патч: {fname}.pending_patch (автоматически применится демоном/перезапуском).")
+                        except Exception as pe:
+                            print(f"      Не удалось создать отложенный патч: {pe}")
             elif inex_cnt > 0:
                 print(f"  [i] {fname}: Уже пропатчен (активен inexigible: {inex_cnt}, AG_LS_PROXY: {ag_proxy_cnt}).")
             else:
@@ -553,6 +627,14 @@ def clean_ide_cache():
         os.path.join(user_prof, "scoop", "persist", "antigravity-ide", "data", "user-data", "CachedData"),
         os.path.join(user_prof, "scoop", "persist", "antigravity-ide", "data", "user-data", "Code Cache", "js"),
     ]
+    if sys.platform == "darwin":
+        mac_support = os.path.join(str(home), "Library", "Application Support")
+        cache_targets.extend([
+            os.path.join(mac_support, "Antigravity", "CachedData"),
+            os.path.join(mac_support, "Antigravity", "Code Cache", "js"),
+            os.path.join(mac_support, "Antigravity IDE", "CachedData"),
+            os.path.join(mac_support, "Antigravity IDE", "Code Cache", "js"),
+        ])
 
     cleaned = 0
     for target in cache_targets:
@@ -708,14 +790,66 @@ def _get_daemon_action_parts():
         runner = py_exe
     return runner, f'"{script_path}" --daemon-check', os.path.dirname(os.path.dirname(script_path))
 
+MACOS_PLIST_LABEL = "com.antigravity.unlocker.daemon"
+MACOS_PLIST_PATH = os.path.join(os.path.expanduser("~"), "Library", "LaunchAgents", f"{MACOS_PLIST_LABEL}.plist")
+
+def _install_macos_launchd_daemon() -> bool:
+    """Установка фонового автопатчера на macOS через launchd (RunAtLoad + каждые 15 мин)."""
+    exe, args_str, _ = _get_daemon_action_parts()
+    prog_args = [exe]
+    if not getattr(sys, "frozen", False):
+        prog_args.append(os.path.abspath(__file__))
+    prog_args.append("--daemon-check")
+
+    args_xml = "\n".join(f"        <string>{a}</string>" for a in prog_args)
+    plist_content = f"""<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>{MACOS_PLIST_LABEL}</string>
+    <key>ProgramArguments</key>
+    <array>
+{args_xml}
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>StartInterval</key>
+    <integer>900</integer>
+    <key>StandardOutPath</key>
+    <string>{os.path.join(BACKUP_ROOT, "daemon_stdout.log")}</string>
+    <key>StandardErrorPath</key>
+    <string>{os.path.join(BACKUP_ROOT, "daemon_stderr.log")}</string>
+</dict>
+</plist>
+"""
+    try:
+        os.makedirs(os.path.dirname(MACOS_PLIST_PATH), exist_ok=True)
+        os.makedirs(BACKUP_ROOT, exist_ok=True)
+        with open(MACOS_PLIST_PATH, "w", encoding="utf-8") as f:
+            f.write(plist_content)
+        subprocess.run(["launchctl", "unload", MACOS_PLIST_PATH], capture_output=True)
+        res = subprocess.run(["launchctl", "load", MACOS_PLIST_PATH], capture_output=True, text=True)
+        if res.returncode == 0:
+            print(f"  [+] macOS LaunchAgent установлен ({MACOS_PLIST_PATH}, Вход + каждые 15 мин).")
+            return True
+        print(f"  [-] Ошибка launchctl load: {res.stderr.strip()}")
+        return False
+    except Exception as e:
+        print(f"  [-] Ошибка создания LaunchAgent: {e}")
+        return False
+
 def install_task_daemon():
     """
-    Регистрация задачи в Планировщике Windows (Task Scheduler):
-    - Запуск с RunLevel Highest (/rl HIGHEST), чтобы AntigravityUnlocker.exe (--uac-admin)
-      не падал с ошибкой 0x800702E4 (ERROR_ELEVATION_REQUIRED).
-    - Два триггера: при входе в систему (AtLogOn) + каждые 15 минут.
-    - Бесшумная работа в фоне с записью событий в backups/daemon.log.
+    Регистрация фонового автопатчера:
+    - Windows: Планировщик задач (RunLevel Highest, Вход + каждые 15 мин).
+    - macOS: launchd LaunchAgent (~/Library/LaunchAgents/com.antigravity.unlocker.daemon.plist).
     """
+    if sys.platform == "darwin":
+        return _install_macos_launchd_daemon()
+    if sys.platform != "win32":
+        print("  [i] На Linux используйте cron или systemd --user с командой: python3 tools/unlocker_core.py --daemon-check")
+        return False
     exe, args_str, work_dir = _get_daemon_action_parts()
     exe_esc = exe.replace("'", "''")
     args_esc = args_str.replace("'", "''")
@@ -765,7 +899,21 @@ Register-ScheduledTask -TaskName '{TASK_NAME}' -Action $action -Trigger @($tLogo
         return False
 
 def uninstall_task_daemon():
-    """Удаление задачи автопатчера из Планировщика Windows."""
+    """Удаление задачи автопатчера (Windows Task Scheduler / macOS LaunchAgent)."""
+    if sys.platform == "darwin":
+        try:
+            if os.path.exists(MACOS_PLIST_PATH):
+                subprocess.run(["launchctl", "unload", MACOS_PLIST_PATH], capture_output=True)
+                os.remove(MACOS_PLIST_PATH)
+                print(f"  [+] macOS LaunchAgent {MACOS_PLIST_LABEL} удалён.")
+            else:
+                print(f"  [i] macOS LaunchAgent {MACOS_PLIST_LABEL} не был установлен.")
+            return True
+        except Exception as e:
+            print(f"  [-] Ошибка удаления LaunchAgent: {e}")
+            return False
+    if sys.platform != "win32":
+        return True
     try:
         res = subprocess.run(
             ["schtasks", "/delete", "/tn", TASK_NAME, "/f"],
@@ -783,8 +931,13 @@ def uninstall_task_daemon():
         return False
 
 def get_daemon_info() -> dict:
-    """Возвращает детальный статус задачи Планировщика (включая проверку ошибки 0x800702E4)."""
+    """Возвращает детальный статус фонового автопатчера (Windows / macOS)."""
     info = {"installed": False, "last_result": None, "elevation_error": False}
+    if sys.platform == "darwin":
+        info["installed"] = os.path.isfile(MACOS_PLIST_PATH)
+        return info
+    if sys.platform != "win32":
+        return info
     try:
         ps = (
             f"$t = Get-ScheduledTask -TaskName '{TASK_NAME}' -ErrorAction SilentlyContinue; "

@@ -1,7 +1,7 @@
 @echo off
 chcp 65001 >nul
 cd /d "%~dp0"
-title Antigravity Unlocker 2.4.0
+title Antigravity Unlocker 2.5.0
 
 :: Проверка прав Администратора
 net session >nul 2>&1

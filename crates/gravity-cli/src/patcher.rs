@@ -24,44 +24,108 @@ pub struct BinaryStatus {
 pub fn find_candidate_binaries() -> Vec<PathBuf> {
     let mut candidates = Vec::new();
 
-    let local_app = std::env::var("LOCALAPPDATA").unwrap_or_default();
-    let _app_data = std::env::var("APPDATA").unwrap_or_default();
-    let user_profile = std::env::var("USERPROFILE").unwrap_or_default();
+    #[cfg(target_os = "windows")]
+    {
+        let local_app = std::env::var("LOCALAPPDATA").unwrap_or_default();
+        let user_profile = std::env::var("USERPROFILE").unwrap_or_default();
 
-    let static_paths = [
-        format!(r"{}\Programs\antigravity\resources\bin\language_server.exe", local_app),
-        format!(r"{}\Programs\antigravity\resources\bin\agy.exe", local_app),
-        format!(r"{}\Programs\Antigravity IDE\resources\app\extensions\antigravity\bin\language_server_windows_x64.exe", local_app),
-        format!(r"{}\Programs\Antigravity IDE\resources\bin\language_server.exe", local_app),
-        format!(r"{}\.gemini\bin\agy.exe", user_profile),
-        format!(r"{}\.gemini\bin\language_server.exe", user_profile),
-        format!(r"{}\.antigravity\bin\agy.exe", user_profile),
-        format!(r"{}\.antigravity\bin\language_server.exe", user_profile),
-    ];
+        let static_paths = [
+            format!(r"{}\Programs\antigravity\resources\bin\language_server.exe", local_app),
+            format!(r"{}\Programs\antigravity\resources\bin\agy.exe", local_app),
+            format!(r"{}\Programs\Antigravity IDE\resources\app\extensions\antigravity\bin\language_server_windows_x64.exe", local_app),
+            format!(r"{}\Programs\Antigravity IDE\resources\bin\language_server.exe", local_app),
+            format!(r"{}\.gemini\bin\agy.exe", user_profile),
+            format!(r"{}\.gemini\bin\language_server.exe", user_profile),
+            format!(r"{}\.antigravity\bin\agy.exe", user_profile),
+            format!(r"{}\.antigravity\bin\language_server.exe", user_profile),
+            format!(r"{}\scoop\apps\antigravity\current\resources\bin\language_server.exe", user_profile),
+            format!(r"{}\scoop\apps\antigravity\current\resources\bin\agy.exe", user_profile),
+        ];
 
-    for p in static_paths {
-        if !p.is_empty() {
+        for p in static_paths {
+            if !p.is_empty() {
+                let path = PathBuf::from(p);
+                if path.is_file() && is_valid_binary_name(&path) && !candidates.contains(&path) {
+                    candidates.push(path);
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let home = std::env::var("HOME").unwrap_or_default();
+        let mac_paths = [
+            "/Applications/Antigravity.app/Contents/Resources/bin/language_server".to_string(),
+            "/Applications/Antigravity.app/Contents/Resources/bin/agy".to_string(),
+            "/Applications/Antigravity IDE.app/Contents/Resources/app/extensions/antigravity/bin/language_server_darwin_arm64".to_string(),
+            "/Applications/Antigravity IDE.app/Contents/Resources/app/extensions/antigravity/bin/language_server_darwin_x64".to_string(),
+            format!("{}/Applications/Antigravity.app/Contents/Resources/bin/language_server", home),
+            format!("{}/Applications/Antigravity.app/Contents/Resources/bin/agy", home),
+            format!("{}/.gemini/bin/agy", home),
+            format!("{}/.gemini/bin/language_server", home),
+            format!("{}/.antigravity/bin/agy", home),
+            "/opt/homebrew/bin/agy".to_string(),
+            "/usr/local/bin/agy".to_string(),
+        ];
+        for p in mac_paths {
             let path = PathBuf::from(p);
-            if path.is_file() && !candidates.contains(&path) {
+            let resolved = fs::canonicalize(&path).unwrap_or(path);
+            if resolved.is_file() && is_valid_binary_name(&resolved) && !candidates.contains(&resolved) {
+                candidates.push(resolved);
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let home = std::env::var("HOME").unwrap_or_default();
+        let linux_paths = [
+            format!("{}/.gemini/bin/agy", home),
+            format!("{}/.gemini/bin/language_server", home),
+            format!("{}/.antigravity/bin/agy", home),
+            "/opt/antigravity/resources/bin/language_server".to_string(),
+            "/usr/bin/agy".to_string(),
+        ];
+        for p in linux_paths {
+            let path = PathBuf::from(p);
+            if path.is_file() && is_valid_binary_name(&path) && !candidates.contains(&path) {
                 candidates.push(path);
             }
         }
     }
 
-    // Check Scoop apps
-    let scoop_dirs = [
-        format!(r"{}\scoop\apps\antigravity\current\resources\bin\language_server.exe", user_profile),
-        format!(r"{}\scoop\apps\antigravity\current\resources\bin\agy.exe", user_profile),
-    ];
-    for p in scoop_dirs {
-        let path = PathBuf::from(p);
-        if path.is_file() && !candidates.contains(&path) {
-            candidates.push(path);
-        }
-    }
-
     candidates
 }
+
+fn is_valid_binary_name(path: &Path) -> bool {
+    let name = path.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
+    if name.contains("desktop-rtc") || name.contains("helper") {
+        return false;
+    }
+    name == "agy" || name == "agy.exe" || name == "language_server" || name == "language_server.exe" || name.starts_with("language_server_")
+}
+
+#[cfg(target_os = "macos")]
+fn resign_macos_if_needed(path: &Path) {
+    use std::process::Command;
+    let _ = Command::new("xattr").args(["-d", "com.apple.quarantine"]).arg(path).output();
+    let _ = Command::new("codesign").args(["--force", "--sign", "-"]).arg(path).output();
+    // Переподписываем .app бандл, если файл находится внутри него
+    let mut cur = path.parent();
+    while let Some(dir) = cur {
+        if dir.extension().and_then(|e| e.to_str()) == Some("app") {
+            let _ = Command::new("xattr").args(["-dr", "com.apple.quarantine"]).arg(dir).output();
+            let _ = Command::new("codesign").args(["--force", "--deep", "--sign", "-"]).arg(dir).output();
+            println!("  {} macOS codesign: re-signed bundle {:?}", "[+]".green(), dir.file_name().unwrap_or_default());
+            break;
+        }
+        cur = dir.parent();
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn resign_macos_if_needed(_path: &Path) {}
 
 pub fn inspect_binary(path: &Path) -> Result<BinaryStatus> {
     let file_name = path.file_name().unwrap_or_default().to_string_lossy().to_string();
@@ -131,6 +195,9 @@ pub fn apply_patch(path: &Path) -> Result<bool> {
             }
 
             mmap.flush()?;
+            drop(mmap);
+            drop(file);
+            resign_macos_if_needed(path);
             println!(
                 "  {} {}: Patched successfully (region: {} replaced, proxy-channel: {} replaced).",
                 "[+]".green().bold(),
