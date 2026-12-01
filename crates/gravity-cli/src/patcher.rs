@@ -21,8 +21,32 @@ pub struct BinaryStatus {
     pub is_locked: bool,
 }
 
-pub fn find_candidate_binaries() -> Vec<PathBuf> {
+pub fn find_candidate_binaries(extra_binaries: &[String]) -> Vec<PathBuf> {
     let mut candidates = Vec::new();
+
+    // 0. Явно переданные пути (--binary / AG_BINARY)
+    for raw in extra_binaries {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            let resolved = fs::canonicalize(&p).unwrap_or(p);
+            if resolved.is_file() && !candidates.contains(&resolved) {
+                candidates.push(resolved);
+            }
+        }
+    }
+    if let Ok(env_bin) = std::env::var("AG_BINARY") {
+        for raw in env_bin.split([':', ';']) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                let p = PathBuf::from(trimmed);
+                let resolved = fs::canonicalize(&p).unwrap_or(p);
+                if resolved.is_file() && !candidates.contains(&resolved) {
+                    candidates.push(resolved);
+                }
+            }
+        }
+    }
 
     #[cfg(target_os = "windows")]
     {
@@ -96,7 +120,34 @@ pub fn find_candidate_binaries() -> Vec<PathBuf> {
             "/usr/lib/antigravity/resources/bin/language_server".to_string(),
             "/usr/local/bin/agy".to_string(),
             "/usr/bin/agy".to_string(),
+            // Стандартные пути внутри Docker-контейнеров
+            "/data/bin/agy".to_string(),
+            "/data/bin/language_server".to_string(),
+            "/app/bin/agy".to_string(),
+            "/app/bin/language_server".to_string(),
         ];
+
+        // Автообнаружение Docker volumes на хосте (/var/lib/docker/volumes/*/_data/...)
+        let docker_vols = Path::new("/var/lib/docker/volumes");
+        if let Ok(entries) = fs::read_dir(docker_vols) {
+            for entry in entries.flatten() {
+                let data_dir = entry.path().join("_data");
+                if data_dir.is_dir() {
+                    for rel in [
+                        "bin/agy",
+                        "bin/language_server",
+                        ".gemini/bin/agy",
+                        ".antigravity/bin/agy",
+                        "agy",
+                    ] {
+                        let cand = data_dir.join(rel);
+                        if cand.is_file() {
+                            linux_paths.push(cand.to_string_lossy().to_string());
+                        }
+                    }
+                }
+            }
+        }
 
         // Пользовательский путь AG_ROOT (для tar.gz / AppImage)
         if let Ok(custom) = std::env::var("AG_ROOT") {
@@ -186,13 +237,36 @@ pub fn inspect_binary(path: &Path) -> Result<BinaryStatus> {
     })
 }
 
+/// Атомарная замена файла через временный файл в той же директории + rename.
+/// На Linux/macOS это позволяет патчить запущенный бинарник (в т.ч. внутри работающего Docker-контейнера)
+/// без ошибки ETXTBSY (Text file busy) и без остановки контейнера!
+fn atomic_replace_file(path: &Path, new_bytes: &[u8]) -> Result<()> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let fname = path.file_name().unwrap_or_default().to_string_lossy();
+    let tmp_path = parent.join(format!(".{}.agtmp.{}", fname, std::process::id()));
+
+    let orig_perms = fs::metadata(path).ok().map(|m| m.permissions());
+    fs::write(&tmp_path, new_bytes)
+        .with_context(|| format!("Failed to write temp file {:?}", tmp_path))?;
+
+    if let Some(perms) = orig_perms {
+        let _ = fs::set_permissions(&tmp_path, perms);
+    }
+
+    if let Err(e) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e.into());
+    }
+    Ok(())
+}
+
 pub fn apply_patch(path: &Path) -> Result<bool> {
     let file_name = path.file_name().unwrap_or_default().to_string_lossy().to_string();
 
     // Check pending patches first
     let pending_patch = path.with_extension("exe.pending_patch");
     if pending_patch.exists() {
-        if let Ok(_) = fs::copy(&pending_patch, path) {
+        if fs::copy(&pending_patch, path).is_ok() {
             let _ = fs::remove_file(&pending_patch);
             println!("  {} {}: Applied pending patch successfully.", "[+]".green(), file_name);
         }
@@ -217,7 +291,6 @@ pub fn apply_patch(path: &Path) -> Result<bool> {
             let mut inel_replaced = 0;
             let mut proxy_replaced = 0;
 
-            // Replace ineligible -> inexigible (10 bytes -> 10 bytes)
             for i in 0..mmap.len().saturating_sub(SIG_INELIGIBLE.len() - 1) {
                 if &mmap[i..i + SIG_INELIGIBLE.len()] == SIG_INELIGIBLE {
                     mmap[i..i + SIG_INELIGIBLE.len()].copy_from_slice(SIG_INEXIGIBLE);
@@ -225,7 +298,6 @@ pub fn apply_patch(path: &Path) -> Result<bool> {
                 }
             }
 
-            // Replace https_proxy -> AG_LS_PROXY (11 bytes -> 11 bytes)
             for i in 0..mmap.len().saturating_sub(SIG_HTTPS_PROXY.len() - 1) {
                 if &mmap[i..i + SIG_HTTPS_PROXY.len()] == SIG_HTTPS_PROXY {
                     mmap[i..i + SIG_HTTPS_PROXY.len()].copy_from_slice(SIG_AG_PROXY);
@@ -247,16 +319,40 @@ pub fn apply_patch(path: &Path) -> Result<bool> {
             Ok(true)
         }
         Err(e) => {
-            // Handle file lock gracefully
+            // На Unix (Linux/Docker/macOS) обходим ETXTBSY (Text file busy) через атомарный tmp + rename!
+            let mut bytes = fs::read(path)?;
+            let inel_cnt = count_occurrences(&bytes, SIG_INELIGIBLE);
+            let proxy_cnt = count_occurrences(&bytes, SIG_HTTPS_PROXY);
+            replace_slice_inplace(&mut bytes, SIG_INELIGIBLE, SIG_INEXIGIBLE);
+            replace_slice_inplace(&mut bytes, SIG_HTTPS_PROXY, SIG_AG_PROXY);
+
+            if cfg!(unix) {
+                match atomic_replace_file(path, &bytes) {
+                    Ok(()) => {
+                        resign_macos_if_needed(path);
+                        println!(
+                            "  {} {}: Patched atomically without stopping container/process (region: {}, proxy: {}).",
+                            "[+]".green().bold(),
+                            file_name,
+                            inel_cnt,
+                            proxy_cnt
+                        );
+                        return Ok(true);
+                    }
+                    Err(ae) => {
+                        println!("  {} {}: Atomic patch failed ({}). Try running with sudo.", "[-]".red(), file_name, ae);
+                        return Ok(false);
+                    }
+                }
+            }
+
+            // Windows fallback: pending_patch
             println!(
                 "  {} {}: File is locked by active process ({}). Writing pending patch...",
                 "[!]".yellow(),
                 file_name,
                 e
             );
-            let mut bytes = fs::read(path)?;
-            replace_slice_inplace(&mut bytes, SIG_INELIGIBLE, SIG_INEXIGIBLE);
-            replace_slice_inplace(&mut bytes, SIG_HTTPS_PROXY, SIG_AG_PROXY);
             fs::write(&pending_patch, bytes)?;
             println!("      Pending patch written to: {:?}", pending_patch);
             Ok(false)
@@ -289,6 +385,9 @@ pub fn rollback_patch(path: &Path) -> Result<bool> {
             }
 
             mmap.flush()?;
+            drop(mmap);
+            drop(file);
+            resign_macos_if_needed(path);
             println!(
                 "  {} {}: Rollback complete (region: {}, proxy-channel: {}).",
                 "[+]".green(),
@@ -299,6 +398,17 @@ pub fn rollback_patch(path: &Path) -> Result<bool> {
             Ok(true)
         }
         Err(e) => {
+            if cfg!(unix) {
+                if let Ok(mut bytes) = fs::read(path) {
+                    replace_slice_inplace(&mut bytes, SIG_INEXIGIBLE, SIG_INELIGIBLE);
+                    replace_slice_inplace(&mut bytes, SIG_AG_PROXY, SIG_HTTPS_PROXY);
+                    if atomic_replace_file(path, &bytes).is_ok() {
+                        resign_macos_if_needed(path);
+                        println!("  {} {}: Atomically rolled back.", "[+]".green(), file_name);
+                        return Ok(true);
+                    }
+                }
+            }
             println!("  {} {}: Cannot rollback, file is locked: {}", "[-]".red(), file_name, e);
             Ok(false)
         }

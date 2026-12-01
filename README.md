@@ -1,6 +1,6 @@
 <div align="center">
 
-# ⚡ Antigravity Unlocker 2.6.0
+# ⚡ Antigravity Unlocker 2.7.0
 
 **Кросс-платформенный комплекс избирательной маршрутизации, нативного Rust-ядра и безопасного бинарного патчинга для работы Google Antigravity Desktop, IDE 2.6+, CLI (`agy`) и моделей Gemini в РФ без глобального VPN.**
 
@@ -32,6 +32,22 @@
 **Быстрая установка Linux CLI одной командой:**
 ```bash
 curl -fsSL https://raw.githubusercontent.com/denis-ershov/gravity-def/main/scripts/install_linux.sh | bash
+```
+
+**Универсальный Docker / VPS режим (на хосте или внутри контейнера):**
+```bash
+# Автоматически находит agy во всех /var/lib/docker/volumes/*/_data/ и /data/bin/agy
+# и патчит атомарно (без ETXTBSY и без остановки контейнера!):
+gravity-cli patch
+
+# Или с явным путём к любому бинарнику:
+gravity-cli patch --binary /path/to/agy
+
+# Генерация блока extra_hosts для docker-compose.yml (если сервер в РФ):
+gravity-cli docker-hosts
+
+# Автопатч каждые 15 минут (systemd --user / crontab):
+gravity-cli daemon install
 ```
 
 ---

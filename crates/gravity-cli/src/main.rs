@@ -12,13 +12,17 @@ mod patcher;
 mod tcp_tune;
 mod vpn;
 
-const VERSION: &str = "2.6.0";
+const VERSION: &str = "2.7.0";
 
 #[derive(Parser)]
 #[command(name = "gravity-cli")]
-#[command(about = "Cross-platform native Rust CLI for Antigravity Unlocker 2.6.0 (Windows / macOS / Linux)", long_about = None)]
-#[command(version = "2.6.0")]
+#[command(about = "Cross-platform native Rust CLI for Antigravity Unlocker 2.7.0 (Windows / macOS / Linux / Docker)", long_about = None)]
+#[command(version = "2.7.0")]
 struct Cli {
+    /// Extra binary path(s) to patch/inspect (e.g. --binary /data/bin/agy)
+    #[arg(short = 'b', long = "binary", global = true)]
+    binaries: Vec<String>,
+
     #[command(subcommand)]
     command: Option<Commands>,
 }
@@ -38,7 +42,7 @@ enum Commands {
     },
     /// Clean rollback of all system modifications
     Rollback,
-    /// Patch Language Server & agy executables
+    /// Patch Language Server & agy executables (including Docker volumes)
     Patch,
     /// Rollback binary patches
     Unpatch,
@@ -52,6 +56,11 @@ enum Commands {
     Daemon {
         #[arg(value_parser = ["install", "remove", "status"])]
         action: String,
+    },
+    /// Generate ready-to-use docker-compose extra_hosts snippet for containers
+    DockerHosts {
+        #[arg(short, long)]
+        ip: Option<String>,
     },
 }
 
@@ -87,10 +96,10 @@ fn is_direct_google_ip(ip: &str) -> bool {
     DIRECT_PREFIXES.iter().any(|p| ip.starts_with(p))
 }
 
-async fn run_command(cmd: Commands) -> Result<()> {
+async fn run_command(cmd: Commands, extra_binaries: &[String]) -> Result<()> {
     match cmd {
         Commands::Status { json } => {
-            let binaries = patcher::find_candidate_binaries();
+            let binaries = patcher::find_candidate_binaries(extra_binaries);
             let mut bin_reports = Vec::new();
             for b in &binaries {
                 if let Ok(st) = patcher::inspect_binary(b) {
@@ -200,7 +209,7 @@ async fn run_command(cmd: Commands) -> Result<()> {
             }
 
             println!("\n{} Patching Antigravity binaries...", "[Step 3/5]".bold());
-            let binaries = patcher::find_candidate_binaries();
+            let binaries = patcher::find_candidate_binaries(extra_binaries);
             for b in binaries {
                 let _ = patcher::apply_patch(&b);
             }
@@ -220,7 +229,7 @@ async fn run_command(cmd: Commands) -> Result<()> {
             let _ = hosts::unpin_hosts();
 
             println!("\n{} Reverting binary patches...", "[2/4]".bold());
-            let binaries = patcher::find_candidate_binaries();
+            let binaries = patcher::find_candidate_binaries(extra_binaries);
             for b in binaries {
                 let _ = patcher::rollback_patch(&b);
             }
@@ -237,14 +246,17 @@ async fn run_command(cmd: Commands) -> Result<()> {
         }
         Commands::Patch => {
             println!("\n{} Patching binaries...", "[*]".bold());
-            let binaries = patcher::find_candidate_binaries();
+            let binaries = patcher::find_candidate_binaries(extra_binaries);
+            if binaries.is_empty() {
+                println!("  {} No Antigravity binaries found. Pass --binary <path> or set AG_ROOT.", "[-]".yellow());
+            }
             for b in binaries {
                 let _ = patcher::apply_patch(&b);
             }
         }
         Commands::Unpatch => {
             println!("\n{} Restoring binaries...", "[*]".bold());
-            let binaries = patcher::find_candidate_binaries();
+            let binaries = patcher::find_candidate_binaries(extra_binaries);
             for b in binaries {
                 let _ = patcher::rollback_patch(&b);
             }
@@ -266,19 +278,37 @@ async fn run_command(cmd: Commands) -> Result<()> {
                 println!("  {} Auto-patcher daemon: {}", "[i]".cyan(), if inst { "INSTALLED".green() } else { "NOT INSTALLED".yellow() });
             }
         },
+        Commands::DockerHosts { ip } => {
+            let target_ip = match ip {
+                Some(user_ip) => user_ip,
+                None => match benchmark::find_fastest_proxy().await {
+                    Some(fastest) => fastest.ip,
+                    None => "45.88.174.252".to_string(),
+                },
+            };
+            println!("\n# Вставьте в docker-compose.yml нужного сервиса (если контейнер в РФ):");
+            println!("extra_hosts:");
+            for domain in hosts::PINNED_DOMAINS {
+                println!("  - \"{}:{}\"", domain, target_ip);
+            }
+            println!("\n# Или для выделенного HTTP-прокси только для agy (не затрагивает остальной контейнер):");
+            println!("environment:");
+            println!("  - AG_LS_PROXY=http://<proxy_host>:<port>");
+        }
     }
     Ok(())
 }
 
-async fn run_interactive_menu() -> Result<()> {
+async fn run_interactive_menu(extra_binaries: &[String]) -> Result<()> {
     loop {
         println!("\n{}", "Выберите действие:".bold());
         println!("  {} Включить полный обход (hosts + патч + кэш)", "1)".green().bold());
-        println!("  {} Только патч бинарников (без hosts / для своего VPN)", "2)".cyan());
+        println!("  {} Только патч бинарников (Docker volumes / свой VPN)", "2)".cyan());
         println!("  {} Статус и диагностика", "3)".cyan());
         println!("  {} Тест пула SNI-прокси (Tokio)", "4)".cyan());
         println!("  {} Установить автопатчер (systemd / crontab / launchd / schtasks)", "5)".cyan());
-        println!("  {} Полный откат (Rollback)", "6)".yellow());
+        println!("  {} Сгенерировать docker-compose extra_hosts", "6)".cyan());
+        println!("  {} Полный откат (Rollback)", "7)".yellow());
         println!("  {} Выход", "0)".dimmed());
         print!("\n> ");
         let _ = io::stdout().flush();
@@ -288,12 +318,13 @@ async fn run_interactive_menu() -> Result<()> {
             break;
         }
         match choice.trim() {
-            "1" => run_command(Commands::Unlock { ip: None }).await?,
-            "2" => run_command(Commands::Patch).await?,
-            "3" => run_command(Commands::Status { json: false }).await?,
-            "4" => run_command(Commands::Benchmark).await?,
-            "5" => run_command(Commands::Daemon { action: "install".to_string() }).await?,
-            "6" => run_command(Commands::Rollback).await?,
+            "1" => run_command(Commands::Unlock { ip: None }, extra_binaries).await?,
+            "2" => run_command(Commands::Patch, extra_binaries).await?,
+            "3" => run_command(Commands::Status { json: false }, extra_binaries).await?,
+            "4" => run_command(Commands::Benchmark, extra_binaries).await?,
+            "5" => run_command(Commands::Daemon { action: "install".to_string() }, extra_binaries).await?,
+            "6" => run_command(Commands::DockerHosts { ip: None }, extra_binaries).await?,
+            "7" => run_command(Commands::Rollback, extra_binaries).await?,
             "0" | "q" | "exit" => break,
             _ => println!("  {} Неверный выбор.", "[!]".yellow()),
         }
@@ -316,12 +347,12 @@ async fn main() -> Result<()> {
     }
 
     match cli.command {
-        Some(cmd) => run_command(cmd).await,
+        Some(cmd) => run_command(cmd, &cli.binaries).await,
         None => {
             if io::stdin().is_terminal() && io::stdout().is_terminal() {
-                run_interactive_menu().await
+                run_interactive_menu(&cli.binaries).await
             } else {
-                run_command(Commands::Status { json: false }).await
+                run_command(Commands::Status { json: false }, &cli.binaries).await
             }
         }
     }

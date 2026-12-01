@@ -12,14 +12,29 @@ pub fn install_daemon() -> Result<()> {
 
     #[cfg(target_os = "linux")]
     {
+        let mut env_lines = String::new();
+        let mut cron_env = String::new();
+        if let Ok(v) = std::env::var("AG_ROOT") {
+            if !v.trim().is_empty() {
+                env_lines.push_str(&format!("Environment=\"AG_ROOT={}\"\n", v.trim()));
+                cron_env.push_str(&format!("AG_ROOT=\"{}\" ", v.trim()));
+            }
+        }
+        if let Ok(v) = std::env::var("AG_BINARY") {
+            if !v.trim().is_empty() {
+                env_lines.push_str(&format!("Environment=\"AG_BINARY={}\"\n", v.trim()));
+                cron_env.push_str(&format!("AG_BINARY=\"{}\" ", v.trim()));
+            }
+        }
+
         if has_systemd_user() {
             let home = std::env::var("HOME").unwrap_or_else(|_| "/root".to_string());
             let unit_dir = std::path::PathBuf::from(&home).join(".config/systemd/user");
             std::fs::create_dir_all(&unit_dir)?;
 
             let service_content = format!(
-                "[Unit]\nDescription=Antigravity Unlocker Auto-Patcher\nAfter=network-online.target\n\n[Service]\nType=oneshot\nExecStart=\"{}\" patch\n",
-                exe
+                "[Unit]\nDescription=Antigravity Unlocker Auto-Patcher\nAfter=network-online.target\n\n[Service]\nType=oneshot\n{}ExecStart=\"{}\" patch\n",
+                env_lines, exe
             );
             let timer_content = "[Unit]\nDescription=Run Antigravity Unlocker Auto-Patcher every 15 minutes\n\n[Timer]\nOnBootSec=1min\nOnUnitActiveSec=15min\nPersistent=true\n\n[Install]\nWantedBy=timers.target\n";
 
@@ -36,8 +51,8 @@ pub fn install_daemon() -> Result<()> {
             }
         }
 
-        // Fallback: user crontab (for WSL2 / Docker / non-systemd Linux)
-        let cron_line = format!("*/15 * * * * \"{}\" patch >/dev/null 2>&1 # gravity-unlocker-daemon", exe);
+        // Fallback: user crontab (for VPS root / WSL2 / Docker / non-systemd Linux)
+        let cron_line = format!("*/15 * * * * {}\"{}\" patch >/dev/null 2>&1 # gravity-unlocker-daemon", cron_env, exe);
         let existing = Command::new("crontab").arg("-l").output().map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
         let mut lines: Vec<String> = existing
             .lines()

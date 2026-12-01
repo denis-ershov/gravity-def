@@ -6,6 +6,21 @@
 
 ---
 
+## [2.7.0] — 2026-12-01
+
+### 🐳 Универсальная поддержка Docker / VPS в `gravity-cli`
+
+#### 📋 Список изменённых файлов:
+* `crates/gravity-cli/src/patcher.rs` —
+  - Добавлено автообнаружение бинарников `agy` / `language_server` во всех Docker volumes на хосте (`/var/lib/docker/volumes/*/_data/{bin/agy,.gemini/bin/agy,...}`) и в стандартных путях внутри контейнеров (`/data/bin/agy`, `/app/bin/agy`).
+  - Добавлен атомарный патч `atomic_replace_file()` (`tmp` + `rename` с сохранением прав): на Linux/macOS патчит запущенные бинарники внутри работающих Docker-контейнеров **без ошибки `ETXTBSY` (Text file busy) и без `docker stop`**.
+  - Поддержка явных путей через глобальный флаг `--binary <path>` (можно указывать несколько раз) и переменную `AG_BINARY`.
+* `crates/gravity-cli/src/main.rs` — Добавлена команда `gravity-cli docker-hosts [--ip <IP>]` для генерации готового `extra_hosts:` блока для `docker-compose.yml` + пункт в интерактивном меню.
+* `crates/gravity-cli/src/daemon.rs` — При установке Linux-демона (`systemd --user` / `crontab`) сохраняются заданные `AG_ROOT` и `AG_BINARY`.
+* `tools/version.py`, `crates/gravity-cli/Cargo.toml`, `README.md`, `AntigravityUnlocker.exe` — Синхронизированы до `2.7.0`.
+
+---
+
 ## [2.6.0] — 2026-12-01
 
 ### 🐧 Полноценный нативный Linux CLI (`gravity-cli` x64/ARM64), интерактивное меню и 5-платформенный CI
