@@ -1,6 +1,6 @@
 <div align="center">
 
-# ⚡ Antigravity Unlocker 2.5.0
+# ⚡ Antigravity Unlocker 2.6.0
 
 **Кросс-платформенный комплекс избирательной маршрутизации, нативного Rust-ядра и безопасного бинарного патчинга для работы Google Antigravity Desktop, IDE 2.6+, CLI (`agy`) и моделей Gemini в РФ без глобального VPN.**
 
@@ -26,6 +26,13 @@
 | **Windows 10/11 (x64)** | `AntigravityUnlocker.exe` / `AntigravityUnlocker-Windows-x64.zip` | Автономный GUI (Catppuccin, встроенный UAC) + Rust CLI `gravity-cli.exe` |
 | **macOS Apple Silicon (M1–M4)** | `AntigravityUnlocker-macOS-arm64.zip` | Нативный бандл `AntigravityUnlocker.app` + `gravity-cli-macos-arm64` (ad-hoc `codesign`) |
 | **macOS Intel (x86_64)** | `AntigravityUnlocker-macOS-x86_64.zip` | Нативный бандл `AntigravityUnlocker.app` + `gravity-cli-macos-x86_64` (ad-hoc `codesign`) |
+| **Linux x86_64** | `gravity-cli-linux-x64.tar.gz` | Нативный Rust CLI (интерактивное меню, `systemd --user` / `crontab`, `dpkg`/`rpm` поиск) |
+| **Linux ARM64** | `gravity-cli-linux-arm64.tar.gz` | Нативный Rust CLI для ARM64-серверов, Raspberry Pi и WSL ARM64 |
+
+**Быстрая установка Linux CLI одной командой:**
+```bash
+curl -fsSL https://raw.githubusercontent.com/denis-ershov/gravity-def/main/scripts/install_linux.sh | bash
+```
 
 ---
 

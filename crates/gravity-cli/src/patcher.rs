@@ -79,18 +79,57 @@ pub fn find_candidate_binaries() -> Vec<PathBuf> {
 
     #[cfg(target_os = "linux")]
     {
+        use std::process::Command;
         let home = std::env::var("HOME").unwrap_or_default();
-        let linux_paths = [
+        let mut linux_paths: Vec<String> = vec![
             format!("{}/.gemini/bin/agy", home),
             format!("{}/.gemini/bin/language_server", home),
             format!("{}/.antigravity/bin/agy", home),
+            format!("{}/.antigravity/bin/language_server", home),
+            format!("{}/.local/share/antigravity/resources/bin/language_server", home),
+            format!("{}/.local/share/antigravity/resources/bin/agy", home),
             "/opt/antigravity/resources/bin/language_server".to_string(),
+            "/opt/antigravity/resources/bin/agy".to_string(),
+            "/opt/Antigravity/resources/bin/language_server".to_string(),
+            "/opt/antigravity-ide/resources/app/extensions/antigravity/bin/language_server_linux_x64".to_string(),
+            "/usr/share/antigravity/resources/bin/language_server".to_string(),
+            "/usr/lib/antigravity/resources/bin/language_server".to_string(),
+            "/usr/local/bin/agy".to_string(),
             "/usr/bin/agy".to_string(),
         ];
+
+        // Пользовательский путь AG_ROOT (для tar.gz / AppImage)
+        if let Ok(custom) = std::env::var("AG_ROOT") {
+            let trimmed = custom.trim();
+            if !trimmed.is_empty() {
+                linux_paths.push(format!("{}/resources/bin/language_server", trimmed));
+                linux_paths.push(format!("{}/resources/bin/agy", trimmed));
+                linux_paths.push(format!("{}/bin/language_server", trimmed));
+                linux_paths.push(format!("{}/bin/agy", trimmed));
+            }
+        }
+
+        // Поиск через пакетные менеджеры dpkg / rpm
+        for (cmd, args) in [
+            ("dpkg", vec!["-L", "antigravity", "antigravity-ide"]),
+            ("rpm", vec!["-ql", "antigravity", "antigravity-ide"]),
+        ] {
+            if let Ok(out) = Command::new(cmd).args(&args).output() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                for line in text.lines() {
+                    let l = line.trim();
+                    if l.contains("language_server") || l.ends_with("/agy") {
+                        linux_paths.push(l.to_string());
+                    }
+                }
+            }
+        }
+
         for p in linux_paths {
             let path = PathBuf::from(p);
-            if path.is_file() && is_valid_binary_name(&path) && !candidates.contains(&path) {
-                candidates.push(path);
+            let resolved = fs::canonicalize(&path).unwrap_or(path);
+            if resolved.is_file() && is_valid_binary_name(&resolved) && !candidates.contains(&resolved) {
+                candidates.push(resolved);
             }
         }
     }
@@ -280,5 +319,34 @@ fn replace_slice_inplace(data: &mut [u8], needle: &[u8], replacement: &[u8]) {
         if &data[i..i + nlen] == needle {
             data[i..i + nlen].copy_from_slice(replacement);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_valid_binary_filter() {
+        assert!(is_valid_binary_name(Path::new("/usr/bin/agy")));
+        assert!(is_valid_binary_name(Path::new("/opt/antigravity/resources/bin/language_server")));
+        assert!(is_valid_binary_name(Path::new("/opt/antigravity/bin/language_server_linux_x64")));
+        assert!(!is_valid_binary_name(Path::new("/opt/antigravity/resources/bin/agy-desktop-rtc")));
+        assert!(!is_valid_binary_name(Path::new("/opt/antigravity/resources/bin/agy-helper")));
+    }
+
+    #[test]
+    fn test_length_preserving_patch_and_rollback() {
+        let mut buf = b"prefix ineligible middle https_proxy suffix".to_vec();
+        let orig = buf.clone();
+        replace_slice_inplace(&mut buf, SIG_INELIGIBLE, SIG_INEXIGIBLE);
+        replace_slice_inplace(&mut buf, SIG_HTTPS_PROXY, SIG_AG_PROXY);
+        assert_eq!(buf.len(), orig.len());
+        assert_eq!(count_occurrences(&buf, SIG_INEXIGIBLE), 1);
+        assert_eq!(count_occurrences(&buf, SIG_AG_PROXY), 1);
+
+        replace_slice_inplace(&mut buf, SIG_INEXIGIBLE, SIG_INELIGIBLE);
+        replace_slice_inplace(&mut buf, SIG_AG_PROXY, SIG_HTTPS_PROXY);
+        assert_eq!(buf, orig);
     }
 }

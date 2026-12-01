@@ -201,6 +201,14 @@ def get_candidate_log_paths():
             if mac_ls.is_file() and str(mac_ls) not in logs:
                 logs.append(str(mac_ls))
 
+    # 5. Linux логи (~/.config/Antigravity*)
+    if sys.platform.startswith("linux"):
+        lin_cfg = user_home / ".config"
+        for app_dir in ("Antigravity", "Antigravity IDE"):
+            lin_ls = lin_cfg / app_dir / "logs" / "language_server.log"
+            if lin_ls.is_file() and str(lin_ls) not in logs:
+                logs.append(str(lin_ls))
+
     return logs
 
 _LS_REFUSAL_RE = re.compile(r"user location is not supported|unsupported_location|location_not_eligible|reason=ineligible", re.I)
@@ -241,6 +249,22 @@ def detect_active_vpn():
                     combined = f"{name} {desc}".lower()
                     if any(k in combined for k in VPN_ADAPTER_KEYWORDS):
                         adapters.append(f"{name} ({desc})".strip())
+        except Exception:
+            pass
+    elif sys.platform.startswith("linux"):
+        try:
+            net_dir = "/sys/class/net"
+            if os.path.isdir(net_dir):
+                for iface in sorted(os.listdir(net_dir)):
+                    low = iface.lower()
+                    if any(low.startswith(k) or k in low for k in ("tun", "tap", "wg", "tailscale", "warp", "singbox", "amnezia", "vpn")):
+                        state_path = os.path.join(net_dir, iface, "operstate")
+                        state = ""
+                        if os.path.isfile(state_path):
+                            with open(state_path, "r", encoding="utf-8", errors="ignore") as sf:
+                                state = sf.read().strip().lower()
+                        if state in ("up", "unknown", ""):
+                            adapters.append(iface)
         except Exception:
             pass
 

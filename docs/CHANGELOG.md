@@ -6,6 +6,23 @@
 
 ---
 
+## [2.6.0] — 2026-12-01
+
+### 🐧 Полноценный нативный Linux CLI (`gravity-cli` x64/ARM64), интерактивное меню и 5-платформенный CI
+
+#### 📋 Список изменённых и созданных файлов:
+* `crates/gravity-cli/src/daemon.rs` — Кросс-платформенный менеджер фонового автопатчера: на Linux регистрирует `systemd --user` unit + timer (`gravity-unlocker.timer`, Вход + каждые 15 мин) с автоматическим fallback на пользовательский `crontab` для WSL 2 / Docker / non-systemd; на macOS `launchd`; на Windows `schtasks /rl HIGHEST`.
+* `crates/gravity-cli/src/vpn.rs` — Кросс-платформенный детектор VPN: на Linux читает `/sys/class/net/` без внешних утилит (`tun*`, `wg*`, `tailscale*`, `warp*`, `singbox*`), на macOS `ifconfig`, на Windows `Get-NetAdapter`.
+* `crates/gravity-cli/src/patcher.rs` — Расширенный поиск на Linux через `dpkg -L`, `rpm -ql`, `/opt`, `/usr/share`, `/usr/lib`, `~/.local/share`, `~/.gemini/bin/agy` и `AG_ROOT` + модульные тесты `cargo test`.
+* `crates/gravity-cli/src/hosts.rs` — Кросс-платформенная очистка DNS-кэша (`resolvectl flush-caches` / `nscd -i hosts` на Linux, `dscacheutil` на macOS, `ipconfig /flushdns` на Windows).
+* `crates/gravity-cli/src/main.rs` — Интерактивное терминальное меню (при запуске без аргументов в TTY), подкоманда `daemon <install|remove|status>`, JSON-статус с полями `os` и `daemon_installed`, версия `2.6.0`.
+* `tools/unlocker_core.py` & `tools/diagnostics.py` — Добавлены Linux-обнаружение (`dpkg`/`rpm`/`AG_ROOT`), чтение `~/.config/Antigravity*/logs/` и Linux VPN-детектор через `/sys/class/net/`.
+* `scripts/install_linux.sh` — 1-строчный установщик Linux CLI (`curl -fsSL ... | bash`) с автоопределением `x86_64` / `aarch64`.
+* `.github/workflows/release.yml` — Добавлены нативные Linux-сборки (`ubuntu-24.04` x64 + `ubuntu-24.04-arm` arm64) с прогоном `cargo test`, обновлены GitHub Actions (`checkout@v5`, `setup-python@v6`, `upload/download-artifact@v5`) для устранения предупреждения Node.js 20.
+* `tools/version.py`, `crates/gravity-cli/Cargo.toml`, `README.md`, `docs/SYSTEM_ARCHITECTURE.md`, `AntigravityUnlocker.exe` — Синхронизированы на `2.6.0`.
+
+---
+
 ## [2.5.0] — 2026-11-29
 
 ### 🍏 Полноценная поддержка macOS (Apple Silicon & Intel) и улучшения по аудиту 4 референсов

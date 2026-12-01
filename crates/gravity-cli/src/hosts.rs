@@ -2,6 +2,24 @@ use anyhow::{Context, Result};
 use colored::*;
 use std::fs;
 use std::path::PathBuf;
+use std::process::Command;
+
+pub fn flush_dns_cache() {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = Command::new("ipconfig").arg("/flushdns").output();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = Command::new("dscacheutil").arg("-flushcache").output();
+        let _ = Command::new("killall").args(["-HUP", "mDNSResponder"]).output();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = Command::new("resolvectl").arg("flush-caches").output();
+        let _ = Command::new("nscd").args(["-i", "hosts"]).output();
+    }
+}
 
 pub const PINNED_DOMAINS: &[&str] = &[
     "cloudcode-pa.googleapis.com",
@@ -45,9 +63,10 @@ pub fn pin_hosts(ip: &str) -> Result<()> {
 
     let final_content = format!("{}{}", cleaned.trim_end(), new_block);
     fs::write(&hosts_path, final_content)
-        .with_context(|| format!("Failed to write to hosts file: {:?}. Please run as Administrator.", hosts_path))?;
+        .with_context(|| format!("Failed to write to hosts file: {:?}. Please run as Administrator / sudo.", hosts_path))?;
 
-    println!("  {} Hosts pinned to {} for {} domains.", "[+]".green().bold(), ip, PINNED_DOMAINS.len());
+    flush_dns_cache();
+    println!("  {} Hosts pinned to {} for {} domains (DNS cache flushed).", "[+]".green().bold(), ip, PINNED_DOMAINS.len());
     Ok(())
 }
 
@@ -58,9 +77,10 @@ pub fn unpin_hosts() -> Result<()> {
 
     let cleaned = clean_existing_block(&content);
     fs::write(&hosts_path, cleaned)
-        .with_context(|| format!("Failed to write to hosts file: {:?}. Please run as Administrator.", hosts_path))?;
+        .with_context(|| format!("Failed to write to hosts file: {:?}. Please run as Administrator / sudo.", hosts_path))?;
 
-    println!("  {} Removed Antigravity entries from hosts.", "[+]".green());
+    flush_dns_cache();
+    println!("  {} Removed Antigravity entries from hosts (DNS cache flushed).", "[+]".green());
     Ok(())
 }
 

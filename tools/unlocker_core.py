@@ -232,6 +232,37 @@ def get_binary_paths():
             "/usr/local/bin/agy",
         ])
 
+    # Linux пути (/opt, /usr/share, ~/.local/share, dpkg/rpm, AG_ROOT)
+    if sys.platform.startswith("linux"):
+        home = str(Path.home())
+        candidate_paths.extend([
+            os.path.join(home, ".gemini", "bin", "agy"),
+            os.path.join(home, ".gemini", "bin", "language_server"),
+            os.path.join(home, ".antigravity", "bin", "agy"),
+            os.path.join(home, ".antigravity", "bin", "language_server"),
+            os.path.join(home, ".local", "share", "antigravity", "resources", "bin", "language_server"),
+            "/opt/antigravity/resources/bin/language_server",
+            "/opt/antigravity/resources/bin/agy",
+            "/opt/Antigravity/resources/bin/language_server",
+            "/usr/share/antigravity/resources/bin/language_server",
+            "/usr/lib/antigravity/resources/bin/language_server",
+            "/usr/local/bin/agy",
+            "/usr/bin/agy",
+        ])
+        ag_root = os.environ.get("AG_ROOT", "").strip()
+        if ag_root and os.path.isdir(ag_root):
+            for sub in ("resources/bin/language_server", "resources/bin/agy", "bin/language_server", "bin/agy"):
+                candidate_paths.append(os.path.join(ag_root, sub))
+        for pkg_cmd in (["dpkg", "-L", "antigravity", "antigravity-ide"], ["rpm", "-ql", "antigravity", "antigravity-ide"]):
+            try:
+                res = subprocess.run(pkg_cmd, capture_output=True, text=True, timeout=3)
+                for line in res.stdout.splitlines():
+                    l = line.strip()
+                    if "language_server" in l or l.endswith("/agy"):
+                        candidate_paths.append(l)
+            except Exception:
+                pass
+
     # shutil.which
     for tool_name in ("language_server", "agy"):
         w = shutil.which(tool_name)

@@ -2,18 +2,22 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 use colored::*;
 use serde::Serialize;
-use std::process::Command;
+use std::io::{self, IsTerminal, Write};
 
 mod benchmark;
 mod cache;
+mod daemon;
 mod hosts;
 mod patcher;
 mod tcp_tune;
+mod vpn;
+
+const VERSION: &str = "2.6.0";
 
 #[derive(Parser)]
 #[command(name = "gravity-cli")]
-#[command(about = "High-performance native Rust core for Antigravity Unlocker 2.5.0", long_about = None)]
-#[command(version = "2.5.0")]
+#[command(about = "Cross-platform native Rust CLI for Antigravity Unlocker 2.6.0 (Windows / macOS / Linux)", long_about = None)]
+#[command(version = "2.6.0")]
 struct Cli {
     #[command(subcommand)]
     command: Option<Commands>,
@@ -44,6 +48,11 @@ enum Commands {
     CleanCache,
     /// Tune Windows TCP/IP stack
     TuneTcp,
+    /// Manage background auto-patcher daemon (systemd --user / crontab / launchd / schtasks)
+    Daemon {
+        #[arg(value_parser = ["install", "remove", "status"])]
+        action: String,
+    },
 }
 
 #[derive(Serialize)]
@@ -59,6 +68,7 @@ struct BinaryReport {
 #[derive(Serialize)]
 struct StatusReport {
     version: String,
+    os: String,
     binaries: Vec<BinaryReport>,
     hosts_pinned_count: usize,
     hosts_pinned_ip: Option<String>,
@@ -66,61 +76,18 @@ struct StatusReport {
     default_proxy_latency_ms: Option<u128>,
     vpn_detected: bool,
     vpn_adapters: Vec<String>,
+    daemon_installed: bool,
 }
 
 fn is_direct_google_ip(ip: &str) -> bool {
-    const DIRECT_PREFIXES: &[&str] = &["172.217.", "142.250.", "216.58.", "173.194.", "74.125.", "64.233."];
+    const DIRECT_PREFIXES: &[&str] = &[
+        "172.217.", "142.250.", "216.58.", "173.194.", "74.125.",
+        "64.233.", "108.177.", "209.85.", "172.253.", "192.178.", "198.18.",
+    ];
     DIRECT_PREFIXES.iter().any(|p| ip.starts_with(p))
 }
 
-fn detect_vpn_adapters() -> Vec<String> {
-    if !cfg!(target_os = "windows") {
-        return Vec::new();
-    }
-    const VPN_KEYS: &[&str] = &[
-        "wintun", "wireguard", "openvpn", "tap-windows", "tap-win",
-        "amnezia", "sing-box", "singbox", "clash", "v2ray", "nekoray",
-        "xray", "outline", "proton", "nordlynx", "mullvad", "warp",
-        "tailscale", "zerotier", "vpn", "nekobox",
-    ];
-
-    let ps = "Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' } | ForEach-Object { \"$($_.Name) ($($_.InterfaceDescription))\" }";
-    let output = Command::new("powershell")
-        .args(["-NoProfile", "-Command", ps])
-        .output();
-
-    let mut found = Vec::new();
-    if let Ok(out) = output {
-        let text = String::from_utf8_lossy(&out.stdout);
-        for line in text.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let lower = trimmed.to_lowercase();
-            if VPN_KEYS.iter().any(|k| lower.contains(k)) {
-                found.push(trimmed.to_string());
-            }
-        }
-    }
-    found
-}
-
-#[tokio::main]
-async fn main() -> Result<()> {
-    #[cfg(target_os = "windows")]
-    let _ = colored::control::set_virtual_terminal(true);
-
-    let cli = Cli::parse();
-    let cmd = cli.command.unwrap_or(Commands::Status { json: false });
-
-    let is_json_status = matches!(cmd, Commands::Status { json: true });
-    if !is_json_status {
-        println!("{}", "============================================================".cyan());
-        println!("{}", " Antigravity Unlocker 2.5.0 [Native Rust Core Engine]      ".cyan().bold());
-        println!("{}", "============================================================".cyan());
-    }
-
+async fn run_command(cmd: Commands) -> Result<()> {
     match cmd {
         Commands::Status { json } => {
             let binaries = patcher::find_candidate_binaries();
@@ -147,12 +114,14 @@ async fn main() -> Result<()> {
                 std::time::Duration::from_millis(2000),
             )
             .await;
-            let vpn_adapters = detect_vpn_adapters();
+            let vpn_adapters = vpn::detect_vpn_adapters();
             let vpn_detected = !vpn_adapters.is_empty();
+            let daemon_installed = daemon::daemon_is_installed();
 
             if json {
                 let report = StatusReport {
-                    version: "2.5.0".to_string(),
+                    version: VERSION.to_string(),
+                    os: std::env::consts::OS.to_string(),
                     binaries: bin_reports,
                     hosts_pinned_count: pinned_count,
                     hosts_pinned_ip: ip_opt,
@@ -160,12 +129,13 @@ async fn main() -> Result<()> {
                     default_proxy_latency_ms: res.latency_ms,
                     vpn_detected,
                     vpn_adapters,
+                    daemon_installed,
                 };
                 println!("{}", serde_json::to_string_pretty(&report)?);
                 return Ok(());
             }
 
-            println!("\n{} Checking binary patch status...", "[1/4]".bold());
+            println!("\n{} Checking binary patch status...", "[1/5]".bold());
             if bin_reports.is_empty() {
                 println!("  {} No Antigravity executables detected.", "[-]".yellow());
             } else {
@@ -182,30 +152,36 @@ async fn main() -> Result<()> {
                 }
             }
 
-            println!("\n{} Checking hosts file pinning...", "[2/4]".bold());
+            println!("\n{} Checking hosts file pinning...", "[2/5]".bold());
             if pinned_count > 0 {
                 let ip_disp = ip_opt.clone().unwrap_or_default();
                 println!("  {} {} domains pinned to {}", "[+]".green(), pinned_count, ip_disp);
                 if passthrough_warn {
-                    println!("  {} WARNING: Pinned IP {} belongs to direct Google range (passthrough leak risk)!", "[!]".red().bold(), ip_disp);
+                    println!("  {} WARNING: Pinned IP {} belongs to direct Google/FakeIP range!", "[!]".red().bold(), ip_disp);
                 }
             } else {
                 println!("  {} No Antigravity domains pinned in hosts.", "[-]".yellow());
             }
 
-            println!("\n{} Probing default proxy latency...", "[3/4]".bold());
+            println!("\n{} Probing default proxy latency...", "[3/5]".bold());
             if let Some(lat) = res.latency_ms {
                 println!("  {} Default proxy (45.88.174.252:443) is alive ({} ms)", "[+]".green(), lat);
             } else {
                 println!("  {} Default proxy connection timed out.", "[-]".red());
             }
 
-            println!("\n{} Checking active VPN adapters (Split Tunneling)...", "[4/4]".bold());
+            println!("\n{} Checking active VPN adapters...", "[4/5]".bold());
             if vpn_detected {
                 println!("  {} Active VPN detected: {}", "[!]".yellow().bold(), vpn_adapters.join(", "));
-                println!("      Add Antigravity binaries to your VPN Split Tunneling exclusions.");
             } else {
                 println!("  {} No active third-party VPN adapters detected.", "[+]".green());
+            }
+
+            println!("\n{} Checking auto-patcher daemon...", "[5/5]".bold());
+            if daemon_installed {
+                println!("  {} Auto-patcher daemon is INSTALLED.", "[+]".green());
+            } else {
+                println!("  {} Auto-patcher daemon is not installed.", "[i]".cyan());
             }
         }
         Commands::Unlock { ip } => {
@@ -219,7 +195,9 @@ async fn main() -> Result<()> {
             };
 
             println!("\n{} Pinning hosts to {}...", "[Step 2/5]".bold(), target_ip);
-            let _ = hosts::pin_hosts(&target_ip);
+            if let Err(e) = hosts::pin_hosts(&target_ip) {
+                println!("  {} {}", "[-]".red(), e);
+            }
 
             println!("\n{} Patching Antigravity binaries...", "[Step 3/5]".bold());
             let binaries = patcher::find_candidate_binaries();
@@ -230,7 +208,7 @@ async fn main() -> Result<()> {
             println!("\n{} Cleaning V8 bytecode cache...", "[Step 4/5]".bold());
             cache::clean_ide_cache();
 
-            println!("\n{} Tuning TCP stack for AI streaming...", "[Step 5/5]".bold());
+            println!("\n{} Tuning TCP stack...", "[Step 5/5]".bold());
             let _ = tcp_tune::tune_tcp_stack();
 
             println!("\n{}", "============================================================".green());
@@ -238,16 +216,19 @@ async fn main() -> Result<()> {
             println!("{}", "============================================================".green());
         }
         Commands::Rollback => {
-            println!("\n{} Reverting hosts modifications...", "[1/3]".bold());
+            println!("\n{} Reverting hosts modifications...", "[1/4]".bold());
             let _ = hosts::unpin_hosts();
 
-            println!("\n{} Reverting binary patches...", "[2/3]".bold());
+            println!("\n{} Reverting binary patches...", "[2/4]".bold());
             let binaries = patcher::find_candidate_binaries();
             for b in binaries {
                 let _ = patcher::rollback_patch(&b);
             }
 
-            println!("\n{} Clearing V8 cache...", "[3/3]".bold());
+            println!("\n{} Removing auto-patcher daemon...", "[3/4]".bold());
+            let _ = daemon::remove_daemon();
+
+            println!("\n{} Clearing V8 cache...", "[4/4]".bold());
             cache::clean_ide_cache();
 
             println!("\n{}", "============================================================".yellow());
@@ -277,7 +258,71 @@ async fn main() -> Result<()> {
         Commands::TuneTcp => {
             let _ = tcp_tune::tune_tcp_stack();
         }
+        Commands::Daemon { action } => match action.as_str() {
+            "install" => daemon::install_daemon()?,
+            "remove" => daemon::remove_daemon()?,
+            _ => {
+                let inst = daemon::daemon_is_installed();
+                println!("  {} Auto-patcher daemon: {}", "[i]".cyan(), if inst { "INSTALLED".green() } else { "NOT INSTALLED".yellow() });
+            }
+        },
+    }
+    Ok(())
+}
+
+async fn run_interactive_menu() -> Result<()> {
+    loop {
+        println!("\n{}", "Выберите действие:".bold());
+        println!("  {} Включить полный обход (hosts + патч + кэш)", "1)".green().bold());
+        println!("  {} Только патч бинарников (без hosts / для своего VPN)", "2)".cyan());
+        println!("  {} Статус и диагностика", "3)".cyan());
+        println!("  {} Тест пула SNI-прокси (Tokio)", "4)".cyan());
+        println!("  {} Установить автопатчер (systemd / crontab / launchd / schtasks)", "5)".cyan());
+        println!("  {} Полный откат (Rollback)", "6)".yellow());
+        println!("  {} Выход", "0)".dimmed());
+        print!("\n> ");
+        let _ = io::stdout().flush();
+
+        let mut choice = String::new();
+        if io::stdin().read_line(&mut choice).is_err() {
+            break;
+        }
+        match choice.trim() {
+            "1" => run_command(Commands::Unlock { ip: None }).await?,
+            "2" => run_command(Commands::Patch).await?,
+            "3" => run_command(Commands::Status { json: false }).await?,
+            "4" => run_command(Commands::Benchmark).await?,
+            "5" => run_command(Commands::Daemon { action: "install".to_string() }).await?,
+            "6" => run_command(Commands::Rollback).await?,
+            "0" | "q" | "exit" => break,
+            _ => println!("  {} Неверный выбор.", "[!]".yellow()),
+        }
+    }
+    Ok(())
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    #[cfg(target_os = "windows")]
+    let _ = colored::control::set_virtual_terminal(true);
+
+    let cli = Cli::parse();
+
+    let is_json_status = matches!(cli.command, Some(Commands::Status { json: true }));
+    if !is_json_status {
+        println!("{}", "============================================================".cyan());
+        println!("{}", format!(" Antigravity Unlocker {} [Native Rust Core | {}] ", VERSION, std::env::consts::OS).cyan().bold());
+        println!("{}", "============================================================".cyan());
     }
 
-    Ok(())
+    match cli.command {
+        Some(cmd) => run_command(cmd).await,
+        None => {
+            if io::stdin().is_terminal() && io::stdout().is_terminal() {
+                run_interactive_menu().await
+            } else {
+                run_command(Commands::Status { json: false }).await
+            }
+        }
+    }
 }
