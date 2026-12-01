@@ -34,7 +34,6 @@ readonly TARGET_DOMAINS=(
     "antigravity-unleash.goog"
     "cloudaicompanion.googleapis.com"
     "jetski-webchannel.googleapis.com"
-    "antigravity.google"
     "alkalimakersuite-pa.googleapis.com"
 )
 
