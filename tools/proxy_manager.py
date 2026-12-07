@@ -364,6 +364,25 @@ class ProxyWatchdog:
         self.thread = None
         self.consecutive_failures = 0
         self._last_vpn_state = None
+        self._last_error_key = None
+        self._suppressed_errors = 0
+
+    def _log_error_dedup(self, key: str, message: str):
+        """Подавляет повторяющиеся одинаковые ошибки в фоновом журнале (подход confeden v2.38.0.1)."""
+        if key == self._last_error_key:
+            self._suppressed_errors += 1
+            return
+        if self._suppressed_errors > 0:
+            self.log(f"[i] (подавлено {self._suppressed_errors} повторяющихся ошибок)")
+            self._suppressed_errors = 0
+        self._last_error_key = key
+        self.log(message)
+
+    def _reset_error_dedup(self):
+        if self._suppressed_errors > 0:
+            self.log(f"[i] Связь восстановлена (подавлено {self._suppressed_errors} повторяющихся ошибок).")
+        self._last_error_key = None
+        self._suppressed_errors = 0
 
     def _check_vpn_transition(self):
         """Отслеживает включение/выключение VPN и сбрасывает DNS-кэш при смене маршрута."""
@@ -414,12 +433,16 @@ class ProxyWatchdog:
                     ok, lat, err = probe_single_host(current_ip, "cloudcode-pa.googleapis.com", timeout=2.5)
 
                 if ok:
+                    self._reset_error_dedup()
                     if vpn_changed:
                         self.log(f"[+] После смены VPN узел {current_ip} доступен ({lat:.0f} ms).")
                     self.consecutive_failures = 0
                 else:
                     self.consecutive_failures += 1
-                    self.log(f"[!] Сбой текущего узла {current_ip} ({err}). Неудач подряд: {self.consecutive_failures}")
+                    self._log_error_dedup(
+                        f"{current_ip}:{err}",
+                        f"[!] Сбой текущего узла {current_ip} ({err}). Неудач подряд: {self.consecutive_failures}"
+                    )
 
                     if self.consecutive_failures >= 2 or vpn_changed:
                         self.log("[*] Инициирован авто-переход (Failover) на резервный живой узел...")

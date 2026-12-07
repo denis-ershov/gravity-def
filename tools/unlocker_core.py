@@ -1010,10 +1010,35 @@ def get_daemon_status():
     return get_daemon_info().get("installed", False)
 
 def _daemon_log(msg: str):
-    """Запись события фонового автопатчера в backups/daemon.log."""
+    """Запись события фонового автопатчера в backups/daemon.log с защитой от дублей и ротацией."""
     try:
         os.makedirs(BACKUP_ROOT, exist_ok=True)
         log_path = os.path.join(BACKUP_ROOT, "daemon.log")
+        # Простая ротация при превышении 512 КБ
+        if os.path.isfile(log_path) and os.path.getsize(log_path) > 512 * 1024:
+            try:
+                with open(log_path, "r", encoding="utf-8", errors="ignore") as f:
+                    tail = f.readlines()[-200:]
+                with open(log_path, "w", encoding="utf-8") as f:
+                    f.writelines(tail)
+            except Exception:
+                pass
+
+        # Не дублируем подряд идентичное сообщение
+        if os.path.isfile(log_path):
+            try:
+                with open(log_path, "rb") as f:
+                    f.seek(0, 2)
+                    size = f.tell()
+                    f.seek(max(0, size - 1024))
+                    last_lines = f.read().decode("utf-8", errors="ignore").splitlines()
+                if last_lines:
+                    prev = last_lines[-1]
+                    if "] " in prev and prev.split("] ", 1)[1].strip() == msg.strip():
+                        return
+            except Exception:
+                pass
+
         ts = time.strftime("%Y-%m-%d %H:%M:%S")
         with open(log_path, "a", encoding="utf-8") as f:
             f.write(f"[{ts}] {msg}\n")

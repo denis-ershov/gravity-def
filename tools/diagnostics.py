@@ -285,7 +285,8 @@ _GLOG_TS_RE = re.compile(r"^[IWEF](\d{2})(\d{2})\s+(\d{2}):(\d{2}):(\d{2})")
 _ISO_TS_RE = re.compile(r"(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})")
 _RATE_LIMIT_RE = re.compile(r"resource_exhausted|quota exceeded|rate.?limit|status.?code.?429|code 429", re.I)
 _VERIFY_RE = re.compile(r"verificationRequired|verification_required|verify your account", re.I)
-_LICENSE_RE = re.compile(r"tosViolation|no_license|license_required|subscription required", re.I)
+_SUBSCRIPTION_RE = re.compile(r"subscription.?required|google.?one|ai.?plus|ai.?pro|ai.?ultra|plan.?required|not.?subscribed|paid.?tier.?required|free.?tier.?unavailable", re.I)
+_LICENSE_RE = re.compile(r"tosViolation|no_license|license_required", re.I)
 
 def _extract_line_timestamp(line: str, fallback_ts: float) -> float:
     """Извлекает unix-время из строки glog (I1125 10:12:33) или ISO-формата."""
@@ -370,6 +371,11 @@ def detect_model_activity():
                         latest_event = (ev_ts, "VERIFICATION_REQUIRED", "VERIFICATION", line.strip())
                     continue
 
+                if _SUBSCRIPTION_RE.search(line):
+                    if not latest_event or ev_ts >= latest_event[0]:
+                        latest_event = (ev_ts, "SUBSCRIPTION_REQUIRED", "SUBSCRIPTION", line.strip())
+                    continue
+
                 if _LICENSE_RE.search(line):
                     if not latest_event or ev_ts >= latest_event[0]:
                         latest_event = (ev_ts, "LICENSE_REQUIRED", "LICENSE", line.strip())
@@ -427,6 +433,15 @@ def detect_model_activity():
             "status": "VERIFICATION_REQUIRED",
             "block_kind": "VERIFICATION",
             "message": "Требуется верификация Google-аккаунта (verificationRequired)",
+            "details": line_txt,
+            "detected_location": detected_loc,
+            "refusal_count": refusal_count,
+        }
+    elif state == "SUBSCRIPTION_REQUIRED":
+        return {
+            "status": "SUBSCRIPTION_REQUIRED",
+            "block_kind": "SUBSCRIPTION",
+            "message": "Ограничение для бесплатного аккаунта: требуется подписка Google AI Plus/Pro/Ultra (one.google.com)",
             "details": line_txt,
             "detected_location": detected_loc,
             "refusal_count": refusal_count,

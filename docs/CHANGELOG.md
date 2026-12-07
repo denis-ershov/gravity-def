@@ -6,6 +6,18 @@
 
 ---
 
+## [2.7.1] — 2026-12-07
+
+### 🩺 Детекция статуса подписки Google AI и анти-спам фоновых журналов
+
+#### 📋 Список изменённых файлов:
+* `tools/diagnostics.py` & `tools/gui_app.py` — В `detect_model_activity()` добавлен статус `SUBSCRIPTION_REQUIRED` (ограничение входа для бесплатного аккаунта без подписки Google AI Plus/Pro/Ultra, с подсказкой проверить `one.google.com`) и отображение `НУЖНА ПОДПИСКА AI` в GUI.
+* `tools/proxy_manager.py` — В `ProxyWatchdog` добавлена дедупликация повторяющихся одинаковых ошибок (`_log_error_dedup` / `_reset_error_dedup`).
+* `tools/unlocker_core.py` — В `_daemon_log()` добавлены защита от подряд идущих дублей и авто-ротация `backups/daemon.log` при >512 КБ.
+* `AntigravityUnlocker.exe` — Пересобран с учётом изменений.
+
+---
+
 ## [2.7.0] — 2026-12-01
 
 ### 🐳 Универсальная поддержка Docker / VPS в `gravity-cli`

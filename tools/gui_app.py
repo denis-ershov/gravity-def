@@ -751,6 +751,8 @@ class AntigravityUnlockerApp(tk.Tk):
             self.lbl_model_status.config(text="ЛИМИТ [429]", fg=t["ACCENT_YELLOW"])
         elif m_status == "VERIFICATION_REQUIRED":
             self.lbl_model_status.config(text="ВЕРИФИКАЦИЯ", fg=t["ACCENT_YELLOW"])
+        elif m_status == "SUBSCRIPTION_REQUIRED":
+            self.lbl_model_status.config(text="НУЖНА ПОДПИСКА AI", fg=t["ACCENT_YELLOW"])
         elif m_status == "LICENSE_REQUIRED":
             self.lbl_model_status.config(text="НЕТ ЛИЦЕНЗИИ", fg=t["ACCENT_RED"])
         elif m_status == "BLOCKED":
