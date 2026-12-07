@@ -193,6 +193,10 @@ class AntigravityUnlockerApp(tk.Tk):
                 bg=t["BG_CARD"],
                 fg=t["TEXT_MAIN"],
             )
+            self.btn_refresh.configure(
+                bg=t["BG_CARD"],
+                fg=t["ACCENT_BLUE"],
+            )
         except Exception:
             pass
         self.log(f"[*] Тема интерфейса переключена: {'Светлая (Catppuccin Latte)' if self.theme_name == 'light' else 'Тёмная (Catppuccin Mocha)'}.")
@@ -274,7 +278,21 @@ class AntigravityUnlockerApp(tk.Tk):
             pady=3,
             cursor="hand2"
         )
-        self.btn_theme.pack(side="right", padx=(10, 0))
+        self.btn_theme.pack(side="right", padx=(6, 0))
+
+        self.btn_refresh = tk.Button(
+            header_frame,
+            text="🔄 Обновить",
+            command=lambda: self.refresh_dashboard_async(force=True),
+            bg=t["BG_CARD"],
+            fg=t["ACCENT_BLUE"],
+            font=("Segoe UI", 9, "bold"),
+            relief="flat",
+            padx=10,
+            pady=3,
+            cursor="hand2"
+        )
+        self.btn_refresh.pack(side="right", padx=(10, 0))
 
         self.admin_badge = tk.Label(
             header_frame,
@@ -706,94 +724,97 @@ class AntigravityUnlockerApp(tk.Tk):
         tk.Button(btn_f, text="🚀 Опубликовать на GitHub", bg="#2E7D32", fg="white", font=("Segoe UI", 9, "bold"), relief="flat", padx=10, pady=5, command=do_publish).pack(side="left")
         tk.Button(btn_f, text="Закрыть", bg="#37474F", fg="white", font=("Segoe UI", 9), relief="flat", padx=10, pady=5, command=dialog.destroy).pack(side="right")
 
-    def refresh_dashboard_async(self):
-        threading.Thread(target=self._refresh_dashboard, daemon=True).start()
+    def refresh_dashboard_async(self, force=False):
+        threading.Thread(target=self._refresh_dashboard, args=(force,), daemon=True).start()
 
-    def _refresh_dashboard(self):
-        # 1. Check Binary Patches (мгновенно через кэш size+mtime_ns)
+    def _refresh_dashboard(self, force_binary_recheck=False):
+        # Все сетевые, файловые и системные проверки выполняются в фоновом потоке
         bins = get_binary_paths()
         all_patched = True
         has_bins = bool(bins)
         for b in bins:
-            info = inspect_binary_cached(b)
+            info = inspect_binary_cached(b, force=force_binary_recheck)
             if "error" in info or info.get("inexigible", 0) == 0:
                 all_patched = False
                 break
 
-        t = self.theme
-        if all_patched and has_bins:
-            self.lbl_patch_status.config(text="ПРОПАТЧЕН [OK]", fg=t["ACCENT_GREEN"])
-        else:
-            self.lbl_patch_status.config(text="ТРЕБУЕТСЯ ПАТЧ", fg=t["ACCENT_RED"])
-
-        # 2. Check Hosts Pin
         pinned_ip = get_current_pinned_ip()
-        if pinned_ip:
-            self.lbl_hosts_status.config(text=f"АКТИВЕН ({pinned_ip})", fg=t["ACCENT_GREEN"])
-        else:
-            self.lbl_hosts_status.config(text="НЕ ПРИВЯЗАН", fg=t["TEXT_MUTED"])
-
-        # 3. Check Gemini API Ping (TCP + TLS + HTTP non-5xx)
         target_host = "cloudcode-pa.googleapis.com"
         probe_target_ip = pinned_ip or "94.130.180.225"
-        ok, lat, err = probe_single_host(probe_target_ip, target_host, timeout=2.0)
-        if ok:
-            self.lbl_ping_status.config(text=f"OK ({lat:.0f} ms)", fg=t["ACCENT_GREEN"])
-        else:
-            self.lbl_ping_status.config(text="ТАЙМАУТ / ОШИБКА", fg=t["ACCENT_RED"])
+        ok_ping, lat, _ = probe_single_host(probe_target_ip, target_host, timeout=2.0)
 
-        # 4. Check Model Activity (Логи за последние 15 минут)
         model_res = detect_model_activity()
-        m_status = model_res["status"]
-        if m_status == "WORKING":
-            self.lbl_model_status.config(text="ОТВЕЧАЕТ [OK]", fg=t["ACCENT_GREEN"])
-        elif m_status == "RATE_LIMITED":
-            self.lbl_model_status.config(text="ЛИМИТ [429]", fg=t["ACCENT_YELLOW"])
-        elif m_status == "VERIFICATION_REQUIRED":
-            self.lbl_model_status.config(text="ВЕРИФИКАЦИЯ", fg=t["ACCENT_YELLOW"])
-        elif m_status == "SUBSCRIPTION_REQUIRED":
-            self.lbl_model_status.config(text="НУЖНА ПОДПИСКА AI", fg=t["ACCENT_YELLOW"])
-        elif m_status == "LICENSE_REQUIRED":
-            self.lbl_model_status.config(text="НЕТ ЛИЦЕНЗИИ", fg=t["ACCENT_RED"])
-        elif m_status == "BLOCKED":
-            bkind = model_res.get("block_kind")
-            lbl = "ОТКАЗ ВХОДА [403]" if bkind == "SIGNIN_BLOCKED" else "ОТКАЗ РЕГИОНА [400]"
-            self.lbl_model_status.config(text=lbl, fg=t["ACCENT_RED"])
-        elif m_status == "NO_LOGS":
-            self.lbl_model_status.config(text="НЕТ ЛОГОВ", fg=t["TEXT_MUTED"])
-        else:
-            self.lbl_model_status.config(text="НЕТ СВЕЖИХ СОБЫТИЙ", fg=t["TEXT_MUTED"])
-
-        # 5. Check TCP stack
         tcp = parse_tcp_global()
         autotuning = tcp.get("receive window auto-tuning level", "unknown")
-        if autotuning == "normal":
-            self.lbl_tcp_status.config(text="NORMAL (TFO/RSS) [OK]", fg=ACCENT_GREEN)
-        else:
-            self.lbl_tcp_status.config(text=f"{autotuning.upper()}", fg=ACCENT_YELLOW)
-
-        # 6. Check Daemon (Task Scheduler)
         d_info = get_daemon_info()
-        if d_info.get("installed"):
-            if d_info.get("elevation_error"):
-                self.lbl_daemon_status.config(text="ОШИБКА UAC [ПЕРЕУСТАНОВИТЕ]", fg=ACCENT_RED)
-                self.btn_daemon_toggle.config(text="⏰ Починить автопатч", bg="#C62828")
-            else:
-                self.lbl_daemon_status.config(text="АКТИВЕН [ВХОД + 15 МИН]", fg=ACCENT_GREEN)
-                self.btn_daemon_toggle.config(text="⏰ Автопатч: ВКЛ", bg="#00695C")
-        else:
-            self.lbl_daemon_status.config(text="НЕ УСТАНОВЛЕН", fg=TEXT_MUTED)
-            self.btn_daemon_toggle.config(text="⏰ Автопатч: ВЫКЛ", bg="#37474F")
-
-        # 7. Check Active VPN (Split Tunneling warning)
         vpn_info = detect_active_vpn()
-        self._vpn_split_paths = vpn_info.get("split_tunnel_paths", [])
-        if vpn_info.get("active"):
-            adapters_str = ", ".join(vpn_info.get("adapters", []))[:70]
-            self.lbl_vpn_warn.config(text=f"⚠️ Активный VPN ({adapters_str}) — добавьте Antigravity в Split Tunneling")
-            self.vpn_banner.pack(fill="x", padx=20, pady=(0, 4))
-        else:
-            self.vpn_banner.pack_forget()
+
+        # Все обновления виджетов Tkinter выполняются СТРОГО в главном UI-потоке
+        def _apply_ui():
+            t = self.theme
+            if all_patched and has_bins:
+                self.lbl_patch_status.config(text="ПРОПАТЧЕН [OK]", fg=t["ACCENT_GREEN"])
+            else:
+                self.lbl_patch_status.config(text="ТРЕБУЕТСЯ ПАТЧ", fg=t["ACCENT_RED"])
+
+            if pinned_ip:
+                self.lbl_hosts_status.config(text=f"АКТИВЕН ({pinned_ip})", fg=t["ACCENT_GREEN"])
+            else:
+                self.lbl_hosts_status.config(text="НЕ ПРИВЯЗАН", fg=t["TEXT_MUTED"])
+
+            if ok_ping:
+                self.lbl_ping_status.config(text=f"OK ({lat:.0f} ms)", fg=t["ACCENT_GREEN"])
+            else:
+                self.lbl_ping_status.config(text="ТАЙМАУТ / ОШИБКА", fg=t["ACCENT_RED"])
+
+            m_status = model_res["status"]
+            if m_status == "WORKING":
+                self.lbl_model_status.config(text="ОТВЕЧАЕТ [OK]", fg=t["ACCENT_GREEN"])
+            elif m_status == "RATE_LIMITED":
+                self.lbl_model_status.config(text="ЛИМИТ [429]", fg=t["ACCENT_YELLOW"])
+            elif m_status == "VERIFICATION_REQUIRED":
+                self.lbl_model_status.config(text="ВЕРИФИКАЦИЯ", fg=t["ACCENT_YELLOW"])
+            elif m_status == "SUBSCRIPTION_REQUIRED":
+                self.lbl_model_status.config(text="НУЖНА ПОДПИСКА AI", fg=t["ACCENT_YELLOW"])
+            elif m_status == "LICENSE_REQUIRED":
+                self.lbl_model_status.config(text="НЕТ ЛИЦЕНЗИИ", fg=t["ACCENT_RED"])
+            elif m_status == "BLOCKED":
+                bkind = model_res.get("block_kind")
+                lbl = "ОТКАЗ ВХОДА [403]" if bkind == "SIGNIN_BLOCKED" else "ОТКАЗ РЕГИОНА [400]"
+                self.lbl_model_status.config(text=lbl, fg=t["ACCENT_RED"])
+            elif m_status == "NO_LOGS":
+                self.lbl_model_status.config(text="НЕТ ЛОГОВ", fg=t["TEXT_MUTED"])
+            else:
+                self.lbl_model_status.config(text="НЕТ СВЕЖИХ СОБЫТИЙ", fg=t["TEXT_MUTED"])
+
+            if autotuning == "normal":
+                self.lbl_tcp_status.config(text="NORMAL (TFO/RSS) [OK]", fg=t["ACCENT_GREEN"])
+            else:
+                self.lbl_tcp_status.config(text=f"{autotuning.upper()}", fg=t["ACCENT_YELLOW"])
+
+            if d_info.get("installed"):
+                if d_info.get("elevation_error"):
+                    self.lbl_daemon_status.config(text="ОШИБКА UAC [ПЕРЕУСТАНОВИТЕ]", fg=t["ACCENT_RED"])
+                    self.btn_daemon_toggle.config(text="⏰ Починить автопатч", bg="#C62828")
+                else:
+                    self.lbl_daemon_status.config(text="АКТИВЕН [ВХОД + 15 МИН]", fg=t["ACCENT_GREEN"])
+                    self.btn_daemon_toggle.config(text="⏰ Автопатч: ВКЛ", bg="#00695C")
+            else:
+                self.lbl_daemon_status.config(text="НЕ УСТАНОВЛЕН", fg=t["TEXT_MUTED"])
+                self.btn_daemon_toggle.config(text="⏰ Автопатч: ВЫКЛ", bg="#37474F")
+
+            self._vpn_split_paths = vpn_info.get("split_tunnel_paths", [])
+            if vpn_info.get("active"):
+                adapters_str = ", ".join(vpn_info.get("adapters", []))[:70]
+                self.lbl_vpn_warn.config(text=f"⚠️ Активный VPN ({adapters_str}) — добавьте Antigravity в Split Tunneling")
+                self.vpn_banner.pack(fill="x", padx=20, pady=(0, 4))
+            else:
+                self.vpn_banner.pack_forget()
+
+        try:
+            self.after(0, _apply_ui)
+        except Exception:
+            pass
 
     def run_cleanup_orphans_thread(self):
         def _task():
@@ -822,7 +843,8 @@ class AntigravityUnlockerApp(tk.Tk):
             self.log(f"[-] Ошибка во время выполнения: {e}")
             self.after(100, lambda: messagebox.showerror("Ошибка", f"Произошла ошибка: {e}"))
         finally:
-            self._refresh_dashboard()
+            self._refresh_dashboard(force_binary_recheck=True)
+            self.log("[+] Состояние дашборда перепроверено и обновлено.")
 
     def run_rollback_thread(self):
         if not is_admin():
@@ -847,7 +869,8 @@ class AntigravityUnlockerApp(tk.Tk):
             self.log(f"[-] Ошибка отката: {e}")
             self.after(100, lambda: messagebox.showerror("Ошибка", f"Ошибка отката: {e}"))
         finally:
-            self._refresh_dashboard()
+            self._refresh_dashboard(force_binary_recheck=True)
+            self.log("[+] Состояние дашборда перепроверено и обновлено.")
 
     def run_tcp_tune_thread(self):
         if not is_admin():

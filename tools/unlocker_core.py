@@ -287,10 +287,40 @@ def _binary_cache_path() -> str:
     os.makedirs(BACKUP_ROOT, exist_ok=True)
     return os.path.join(BACKUP_ROOT, "binary_cache.json")
 
-def inspect_binary_cached(bpath: str) -> dict:
+def invalidate_binary_cache(bpath: str = None) -> None:
+    """
+    Сбрасывает кэш статуса бинарника (в памяти и в backups/binary_cache.json).
+    Критично после patch_binaries()/unpatch_binaries(), т.к. патчи length-preserving
+    и sync_agy_sidecar_metadata() сохраняет исходный mtime!
+    """
+    global _BINARY_STATUS_MEM_CACHE
+    cpath = _binary_cache_path()
+    if bpath is None:
+        _BINARY_STATUS_MEM_CACHE.clear()
+        try:
+            if os.path.isfile(cpath):
+                os.remove(cpath)
+        except Exception:
+            pass
+        return
+
+    norm_key = os.path.normpath(bpath).lower()
+    _BINARY_STATUS_MEM_CACHE.pop(norm_key, None)
+    if os.path.isfile(cpath):
+        try:
+            with open(cpath, "r", encoding="utf-8") as cf:
+                disk_cache = json.load(cf)
+            if norm_key in disk_cache:
+                del disk_cache[norm_key]
+                with open(cpath, "w", encoding="utf-8") as cf:
+                    json.dump(disk_cache, cf, indent=2, ensure_ascii=False)
+        except Exception:
+            pass
+
+def inspect_binary_cached(bpath: str, force: bool = False) -> dict:
     """
     Быстрая проверка сигнатур бинарника с кэшированием по (path, size, mtime_ns).
-    Исключает повторное чтение 150-240 МБ файлов на каждое обновление дашборда (<5 мс).
+    При force=True принудительно перечитывает файл и обновляет кэш.
     """
     fname = os.path.basename(bpath)
     try:
@@ -301,36 +331,46 @@ def inspect_binary_cached(bpath: str) -> dict:
     norm_key = os.path.normpath(bpath).lower()
     sig = (st.st_size, st.st_mtime_ns)
 
-    # 1. Память процесса
-    mem = _BINARY_STATUS_MEM_CACHE.get(norm_key)
-    if mem and mem.get("_sig") == sig:
-        res = dict(mem)
-        res.pop("_sig", None)
-        res["pending_patch"] = os.path.exists(bpath + ".pending_patch")
-        return res
+    if not force:
+        # 1. Память процесса
+        mem = _BINARY_STATUS_MEM_CACHE.get(norm_key)
+        if mem and mem.get("_sig") == sig:
+            res = dict(mem)
+            res.pop("_sig", None)
+            res["pending_patch"] = os.path.exists(bpath + ".pending_patch")
+            return res
 
-    # 2. Дисковый кэш backups/binary_cache.json
-    disk_cache = {}
-    cpath = _binary_cache_path()
-    if os.path.isfile(cpath):
-        try:
-            with open(cpath, "r", encoding="utf-8") as cf:
-                disk_cache = json.load(cf)
-            entry = disk_cache.get(norm_key)
-            if entry and entry.get("size") == st.st_size and entry.get("mtime_ns") == st.st_mtime_ns:
-                cached_res = {
-                    "name": fname,
-                    "path": bpath,
-                    "ineligible": entry["ineligible"],
-                    "inexigible": entry["inexigible"],
-                    "https_proxy": entry["https_proxy"],
-                    "ag_ls_proxy": entry["ag_ls_proxy"],
-                    "pending_patch": os.path.exists(bpath + ".pending_patch"),
-                }
-                _BINARY_STATUS_MEM_CACHE[norm_key] = {**cached_res, "_sig": sig}
-                return cached_res
-        except Exception:
-            disk_cache = {}
+        # 2. Дисковый кэш backups/binary_cache.json
+        disk_cache = {}
+        cpath = _binary_cache_path()
+        if os.path.isfile(cpath):
+            try:
+                with open(cpath, "r", encoding="utf-8") as cf:
+                    disk_cache = json.load(cf)
+                entry = disk_cache.get(norm_key)
+                if entry and entry.get("size") == st.st_size and entry.get("mtime_ns") == st.st_mtime_ns:
+                    cached_res = {
+                        "name": fname,
+                        "path": bpath,
+                        "ineligible": entry["ineligible"],
+                        "inexigible": entry["inexigible"],
+                        "https_proxy": entry["https_proxy"],
+                        "ag_ls_proxy": entry["ag_ls_proxy"],
+                        "pending_patch": os.path.exists(bpath + ".pending_patch"),
+                    }
+                    _BINARY_STATUS_MEM_CACHE[norm_key] = {**cached_res, "_sig": sig}
+                    return cached_res
+            except Exception:
+                disk_cache = {}
+    else:
+        disk_cache = {}
+        cpath = _binary_cache_path()
+        if os.path.isfile(cpath):
+            try:
+                with open(cpath, "r", encoding="utf-8") as cf:
+                    disk_cache = json.load(cf)
+            except Exception:
+                disk_cache = {}
 
     # 3. Полное чтение файла (только при первом запуске или после изменения/обновления файла)
     try:
@@ -521,6 +561,7 @@ def apply_pending_patches():
                 with open(bpath, "wb") as bf:
                     bf.write(pdata)
                 sync_agy_sidecar_metadata(bpath, orig_stat, pdata)
+                invalidate_binary_cache(bpath)
                 os.remove(pending)
                 print(f"  [+] {fname}: Отложенный патч успешно применен.")
             except PermissionError:
@@ -578,6 +619,7 @@ def patch_binaries():
                         f.write(new_data)
                     sync_agy_sidecar_metadata(bpath, orig_stat, new_data)
                     resign_macos_binary(bpath)
+                    invalidate_binary_cache(bpath)
                     record_patch_journal(bpath, orig_hash, patched_hash)
                     print(f"  [+] {fname}: Успешно пропатчен ({', '.join(changes)}).")
                     patched_any = True
@@ -634,6 +676,7 @@ def unpatch_binaries():
                     with open(bpath, "wb") as f:
                         f.write(new_data)
                     sync_agy_sidecar_metadata(bpath, orig_stat, new_data)
+                    invalidate_binary_cache(bpath)
                     clear_journal_entry(bpath)
                     print(f"  [+] {fname}: Полностью откачен обратно (регион: {inex_cnt}, прокси: {ag_proxy_cnt}).")
                 except PermissionError:
