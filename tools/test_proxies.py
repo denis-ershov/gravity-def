@@ -14,7 +14,7 @@ PROXIES = [
 SNI_HOSTS = [
     "generativelanguage.googleapis.com",
     "daily-cloudcode-pa.googleapis.com",
-    "antigravity-unleash.goog"
+    "cloudcode-pa.googleapis.com",
 ]
 
 def probe_proxy(ip):

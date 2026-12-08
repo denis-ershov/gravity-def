@@ -6,6 +6,24 @@
 
 ---
 
+## [2.7.3] — 2026-12-08
+
+### 🔧 Починка автообновлений Antigravity, структурный rename-фильтр и детекция контент-фильтра Google
+
+#### 📋 Список изменённых файлов:
+* `tools/proxy_manager.py`, `tools/pin_hosts.py`, `tools/diagnostics.py`, `tools/test_proxies.py`, `crates/gravity-cli/src/hosts.rs` —
+  - Удалены `antigravity-unleash.goog` и `jetski-webchannel.googleapis.com` из `PINNED_HOSTS`, `SNI_HOSTS`, `TARGET_DOMAINS` и `PINNED_DOMAINS`.
+  - Обоснование: оба домена не поддерживаются SNI-нодами (`antigravity-unleash.goog` → `SSLEOFError`, `jetski-webchannel.googleapis.com` → `TimeoutError`), из-за чего их привязка в `hosts` ломала проверку обновлений и feature flags внутри Antigravity.
+* `tools/unlocker_core.py` & `crates/gravity-cli/src/patcher.rs` —
+  - Добавлен структурно-контекстный фильтр `find_ineligible_field_offsets()` (подход `agy-unlock v2.2.9`): замена `ineligible -> inexigible` применяется только к настоящим protobuf/Go-полям (теги дескриптора `\x0a\x0a` / `\x52\x0a`, Go struct tags `name=` / `json=` / `json:"` и запасная эвристика ±512 байт), не затрагивая обычный текст и составные идентификаторы (`ineligible_reason`, `ineligible_tiers`).
+* `tools/diagnostics.py` & `tools/gui_app.py` —
+  - Добавлена детекция `SAFETY_BLOCKED` (`FINISH_REASON_PROHIBITED_CONTENT`, `blocked by content safety filters` и др., подход `confeden v2.38.0.4`), чтобы контент-фильтр Google не выглядел как поломка обхода.
+  - Расширен паттерн региональных отказов для личных аккаунтов (`your current account is not eligible for gemini code assist for individuals`, `not currently available in your location`).
+  - В дашборде GUI проверка патча теперь учитывает остаточные непропатченные `ineligible` поля.
+* `tools/version.py`, `crates/gravity-cli/Cargo.toml`, `AntigravityUnlocker.exe` — Обновлены до `2.7.3` и пересобраны.
+
+---
+
 ## [2.7.2] — 2026-12-07
 
 ### 🔄 Автоматическое обновление и перепроверка дашборда после патча / отката

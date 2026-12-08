@@ -26,9 +26,7 @@ pub const PINNED_DOMAINS: &[&str] = &[
     "daily-cloudcode-pa.googleapis.com",
     "generativelanguage.googleapis.com",
     "aicode.googleapis.com",
-    "antigravity-unleash.goog",
     "cloudaicompanion.googleapis.com",
-    "jetski-webchannel.googleapis.com",
     "alkalimakersuite-pa.googleapis.com",
 ];
 

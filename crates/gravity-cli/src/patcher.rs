@@ -221,7 +221,7 @@ pub fn inspect_binary(path: &Path) -> Result<BinaryStatus> {
     let file_name = path.file_name().unwrap_or_default().to_string_lossy().to_string();
     let bytes = fs::read(path).with_context(|| format!("Failed to read binary {:?}", path))?;
 
-    let ineligible = count_occurrences(&bytes, SIG_INELIGIBLE);
+    let ineligible = find_ineligible_field_offsets(&bytes).len();
     let inexigible = count_occurrences(&bytes, SIG_INEXIGIBLE);
     let https_proxy = count_occurrences(&bytes, SIG_HTTPS_PROXY);
     let ag_proxy = count_occurrences(&bytes, SIG_AG_PROXY);
@@ -288,14 +288,13 @@ pub fn apply_patch(path: &Path) -> Result<bool> {
         Ok(file) => {
             let mut mmap = unsafe { MmapMut::map_mut(&file)? };
 
+            let inel_offsets = find_ineligible_field_offsets(&mmap);
             let mut inel_replaced = 0;
             let mut proxy_replaced = 0;
 
-            for i in 0..mmap.len().saturating_sub(SIG_INELIGIBLE.len() - 1) {
-                if &mmap[i..i + SIG_INELIGIBLE.len()] == SIG_INELIGIBLE {
-                    mmap[i..i + SIG_INELIGIBLE.len()].copy_from_slice(SIG_INEXIGIBLE);
-                    inel_replaced += 1;
-                }
+            for pos in inel_offsets {
+                mmap[pos..pos + SIG_INELIGIBLE.len()].copy_from_slice(SIG_INEXIGIBLE);
+                inel_replaced += 1;
             }
 
             for i in 0..mmap.len().saturating_sub(SIG_HTTPS_PROXY.len() - 1) {
@@ -321,9 +320,12 @@ pub fn apply_patch(path: &Path) -> Result<bool> {
         Err(e) => {
             // На Unix (Linux/Docker/macOS) обходим ETXTBSY (Text file busy) через атомарный tmp + rename!
             let mut bytes = fs::read(path)?;
-            let inel_cnt = count_occurrences(&bytes, SIG_INELIGIBLE);
+            let inel_offsets = find_ineligible_field_offsets(&bytes);
+            let inel_cnt = inel_offsets.len();
             let proxy_cnt = count_occurrences(&bytes, SIG_HTTPS_PROXY);
-            replace_slice_inplace(&mut bytes, SIG_INELIGIBLE, SIG_INEXIGIBLE);
+            for pos in inel_offsets {
+                bytes[pos..pos + SIG_INELIGIBLE.len()].copy_from_slice(SIG_INEXIGIBLE);
+            }
             replace_slice_inplace(&mut bytes, SIG_HTTPS_PROXY, SIG_AG_PROXY);
 
             if cfg!(unix) {
@@ -415,6 +417,96 @@ pub fn rollback_patch(path: &Path) -> Result<bool> {
     }
 }
 
+const RENAME_DESC_PREFIXES: &[&[u8]] = &[
+    b"\x0a\x0a", // FieldDescriptorProto.name (тег 1, длина 10)
+    b"\x52\x0a", // FieldDescriptorProto.json_name (тег 10, длина 10)
+];
+
+const RENAME_GOTAG_PREFIXES: &[&[u8]] = &[
+    b"name=",
+    b"json=",
+    b"json:\"",
+];
+
+const RENAME_CONTEXT_ANCHORS: &[&[u8]] = &[
+    b"protobuf",
+    b"proto3",
+    b"descriptor",
+    b"omitempty",
+    b"verification_required",
+    b"language_server",
+    b"IneligibleInfo",
+    b"google.protobuf",
+    b"uint32",
+];
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return false;
+    }
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+/// Структурно-контекстный поиск protobuf/Go-поля `ineligible` (подход agy-unlock v2.2.9).
+pub fn find_ineligible_field_offsets(data: &[u8]) -> Vec<usize> {
+    let plen = SIG_INELIGIBLE.len();
+    if data.len() < plen {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut i = 0;
+    let limit = data.len() - plen;
+    while i <= limit {
+        if &data[i..i + plen] == SIG_INELIGIBLE {
+            let next_is_ident = (i + plen < data.len()) && is_ident_byte(data[i + plen]);
+            let mut matched = false;
+
+            // 1a. Protobuf descriptor prefix
+            for pref in RENAME_DESC_PREFIXES {
+                if i >= pref.len() && &data[i - pref.len()..i] == *pref {
+                    matched = true;
+                    break;
+                }
+            }
+
+            // 1b. Go struct tag prefix
+            if !matched && !next_is_ident {
+                for pref in RENAME_GOTAG_PREFIXES {
+                    if i >= pref.len() && &data[i - pref.len()..i] == *pref {
+                        matched = true;
+                        break;
+                    }
+                }
+            }
+
+            // 2. Fallback heuristic: whole word + technical anchor within ±512 bytes
+            if !matched && !next_is_ident {
+                let prev_is_ident = i > 0 && is_ident_byte(data[i - 1]);
+                if !prev_is_ident {
+                    let ws = i.saturating_sub(512);
+                    let we = (i + plen + 512).min(data.len());
+                    let win = &data[ws..we];
+                    if RENAME_CONTEXT_ANCHORS.iter().any(|a| contains_subslice(win, a)) {
+                        matched = true;
+                    }
+                }
+            }
+
+            if matched {
+                out.push(i);
+            }
+            i += plen;
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
 fn count_occurrences(haystack: &[u8], needle: &[u8]) -> usize {
     if needle.is_empty() || haystack.len() < needle.len() {
         return 0;
@@ -447,9 +539,11 @@ mod tests {
 
     #[test]
     fn test_length_preserving_patch_and_rollback() {
-        let mut buf = b"prefix ineligible middle https_proxy suffix".to_vec();
+        let mut buf = b"prefix \x0a\x0aineligible middle https_proxy suffix".to_vec();
         let orig = buf.clone();
-        replace_slice_inplace(&mut buf, SIG_INELIGIBLE, SIG_INEXIGIBLE);
+        let offs = find_ineligible_field_offsets(&buf);
+        assert_eq!(offs.len(), 1);
+        buf[offs[0]..offs[0] + SIG_INELIGIBLE.len()].copy_from_slice(SIG_INEXIGIBLE);
         replace_slice_inplace(&mut buf, SIG_HTTPS_PROXY, SIG_AG_PROXY);
         assert_eq!(buf.len(), orig.len());
         assert_eq!(count_occurrences(&buf, SIG_INEXIGIBLE), 1);
@@ -458,5 +552,17 @@ mod tests {
         replace_slice_inplace(&mut buf, SIG_INEXIGIBLE, SIG_INELIGIBLE);
         replace_slice_inplace(&mut buf, SIG_AG_PROXY, SIG_HTTPS_PROXY);
         assert_eq!(buf, orig);
+    }
+
+    #[test]
+    fn test_structural_rename_filter_rejects_prose_and_compounds() {
+        let mut data = vec![0u8; 600];
+        data.extend_from_slice(b"user is ineligible for this feature\x00ineligible_reason\x00");
+        data.extend_from_slice(&vec![0u8; 600]);
+        data.extend_from_slice(b"\x0a\x0aineligibleR\x52\x0aineligible\x12");
+        data.extend_from_slice(&vec![0u8; 600]);
+        data.extend_from_slice(b"json:\"ineligible,omitempty\"");
+        let offs = find_ineligible_field_offsets(&data);
+        assert_eq!(offs.len(), 3);
     }
 }

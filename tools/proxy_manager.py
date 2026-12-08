@@ -28,7 +28,6 @@ SNI_HOSTS = [
     "generativelanguage.googleapis.com",
     "daily-cloudcode-pa.googleapis.com",
     "aicode.googleapis.com",
-    "antigravity-unleash.goog",
 ]
 
 # Точные CIDR-сети прямого Google Front End + FakeIP (подход vezlin1 v3.1.0 + Asalio123 v3.0.0)
@@ -71,9 +70,7 @@ PINNED_HOSTS = [
     "cloudcode-pa.googleapis.com",
     "daily-cloudcode-pa.googleapis.com",
     "generativelanguage.googleapis.com",
-    "antigravity-unleash.goog",
     "cloudaicompanion.googleapis.com",
-    "jetski-webchannel.googleapis.com",
     "alkalimakersuite-pa.googleapis.com",
     "aistudio.google.com",
     "aicode.googleapis.com"

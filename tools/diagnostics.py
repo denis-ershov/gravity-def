@@ -29,12 +29,10 @@ from tools.unlocker_core import (
 )
 
 TARGET_DOMAINS = [
-    "antigravity.google",
     "cloudcode-pa.googleapis.com",
     "generativelanguage.googleapis.com",
     "daily-cloudcode-pa.googleapis.com",
     "aicode.googleapis.com",
-    "antigravity-unleash.goog",
     "cloudaicompanion.googleapis.com",
     "accounts.google.com",
     "oauth2.googleapis.com"
@@ -211,7 +209,12 @@ def get_candidate_log_paths():
 
     return logs
 
-_LS_REFUSAL_RE = re.compile(r"user location is not supported|unsupported_location|location_not_eligible|reason=ineligible", re.I)
+_LS_REFUSAL_RE = re.compile(
+    r"user location is not supported|unsupported_location|location_not_eligible|reason=ineligible"
+    r"|your current account is not eligible for gemini code assist for individuals"
+    r"|not currently available in your location",
+    re.I,
+)
 _LS_DETECTED_LOC_RE = re.compile(r'detected_location\\?":\s*\\?"([A-Z]{2})|Detected location:\s*([A-Z]{2})')
 
 VPN_ADAPTER_KEYWORDS = (
@@ -287,6 +290,14 @@ _RATE_LIMIT_RE = re.compile(r"resource_exhausted|quota exceeded|rate.?limit|stat
 _VERIFY_RE = re.compile(r"verificationRequired|verification_required|verify your account", re.I)
 _SUBSCRIPTION_RE = re.compile(r"subscription.?required|google.?one|ai.?plus|ai.?pro|ai.?ultra|plan.?required|not.?subscribed|paid.?tier.?required|free.?tier.?unavailable", re.I)
 _LICENSE_RE = re.compile(r"tosViolation|no_license|license_required", re.I)
+_SAFETY_RE = re.compile(
+    r"blocked by content safety filters|flagged as potentially unsafe"
+    r"|finish_reason_prohibited_content|finish_reason_generated_content_safety"
+    r"|finish_reason_generated_content_prohibited|finish_reason_blocklist"
+    r"|\"finishreason\":\s*\"(?:safety|prohibited_content|blocklist)\""
+    r"|\"blockreason\":\s*\"(?:safety|prohibited_content)\"",
+    re.I,
+)
 
 def _extract_line_timestamp(line: str, fallback_ts: float) -> float:
     """Извлекает unix-время из строки glog (I1125 10:12:33) или ISO-формата."""
@@ -381,6 +392,11 @@ def detect_model_activity():
                         latest_event = (ev_ts, "LICENSE_REQUIRED", "LICENSE", line.strip())
                     continue
 
+                if _SAFETY_RE.search(line):
+                    if not latest_event or ev_ts >= latest_event[0]:
+                        latest_event = (ev_ts, "SAFETY_BLOCKED", "SAFETY", line.strip())
+                    continue
+
                 refused = bool(_LS_REFUSAL_RE.search(line))
                 denied_403 = ("PERMISSION_DENIED" in line and "403" in line) or ("403 Forbidden" in line and "aicode" in low)
                 if not (refused or denied_403):
@@ -442,6 +458,15 @@ def detect_model_activity():
             "status": "SUBSCRIPTION_REQUIRED",
             "block_kind": "SUBSCRIPTION",
             "message": "Ограничение для бесплатного аккаунта: требуется подписка Google AI Plus/Pro/Ultra (one.google.com)",
+            "details": line_txt,
+            "detected_location": detected_loc,
+            "refusal_count": refusal_count,
+        }
+    elif state == "SAFETY_BLOCKED":
+        return {
+            "status": "SAFETY_BLOCKED",
+            "block_kind": "SAFETY",
+            "message": "Ответ заблокирован контент-фильтром безопасности Google (обход работает штатно)",
             "details": line_txt,
             "detected_location": detected_loc,
             "refusal_count": refusal_count,

@@ -13,7 +13,6 @@ END_MARKER = "# === ANTIGRAVITY_UNLOCKER_PIN_END ==="
 PINNED_ENTRIES = [
     ("generativelanguage.googleapis.com", "45.88.174.254"),
     ("daily-cloudcode-pa.googleapis.com", "45.88.174.254"),
-    ("antigravity-unleash.goog", "45.88.174.254"),
     ("cloudaicompanion.googleapis.com", "45.88.174.254"),
     ("cloudcode-pa.googleapis.com", "45.88.174.254"),
     ("aicode.googleapis.com", "45.88.174.254"),

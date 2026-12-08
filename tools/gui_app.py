@@ -734,7 +734,7 @@ class AntigravityUnlockerApp(tk.Tk):
         has_bins = bool(bins)
         for b in bins:
             info = inspect_binary_cached(b, force=force_binary_recheck)
-            if "error" in info or info.get("inexigible", 0) == 0:
+            if "error" in info or info.get("inexigible", 0) == 0 or info.get("ineligible", 0) > 0:
                 all_patched = False
                 break
 
@@ -776,6 +776,8 @@ class AntigravityUnlockerApp(tk.Tk):
                 self.lbl_model_status.config(text="ВЕРИФИКАЦИЯ", fg=t["ACCENT_YELLOW"])
             elif m_status == "SUBSCRIPTION_REQUIRED":
                 self.lbl_model_status.config(text="НУЖНА ПОДПИСКА AI", fg=t["ACCENT_YELLOW"])
+            elif m_status == "SAFETY_BLOCKED":
+                self.lbl_model_status.config(text="ФИЛЬТР КОНТЕНТА [OK]", fg=t["ACCENT_YELLOW"])
             elif m_status == "LICENSE_REQUIRED":
                 self.lbl_model_status.config(text="НЕТ ЛИЦЕНЗИИ", fg=t["ACCENT_RED"])
             elif m_status == "BLOCKED":

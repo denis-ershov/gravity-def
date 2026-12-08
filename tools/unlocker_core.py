@@ -36,6 +36,79 @@ SIG_INEXIGIBLE = b"inexigible"   # 10 bytes
 SIG_HTTPS_PROXY = b"https_proxy" # 11 bytes
 SIG_AG_PROXY    = b"AG_LS_PROXY" # 11 bytes
 
+# Структурные контексты protobuf/Go-поля `ineligible` (подход agy-unlock v2.2.9):
+# исключают ложные замены в обычном тексте и составных полях (ineligible_reason, ineligible_tiers).
+_RENAME_DESC_PREFIXES = (
+    b"\x0a\x0a",  # FieldDescriptorProto.name (тег 1, длина 10)
+    b"\x52\x0a",  # FieldDescriptorProto.json_name (тег 10, длина 10)
+)
+_RENAME_GOTAG_PREFIXES = (
+    b"name=",     # protobuf:"...,name=ineligible,proto3"
+    b"json=",     # json=ineligible,proto3
+    b'json:"',    # json:"ineligible,omitempty"
+)
+_RENAME_CONTEXT_ANCHORS = (
+    b"protobuf", b"proto3", b"descriptor", b"omitempty",
+    b"verification_required", b"language_server", b"IneligibleInfo",
+    b"google.protobuf", b"uint32", b"string",
+)
+
+def _is_ident_byte(b: int) -> bool:
+    return (0x30 <= b <= 0x39) or (0x41 <= b <= 0x5A) or (0x61 <= b <= 0x7A) or b == 0x5F
+
+def find_ineligible_field_offsets(data: bytes) -> list:
+    """
+    Возвращает смещения только настоящих protobuf/Go-полей `ineligible`:
+    1) Структурный путь: дескриптор protobuf (0a 0a / 52 0a) или Go struct tag (name=/json=/json:").
+    2) Запасной эвристический путь: целое слово + технический анкер в окне ±512 байт.
+    """
+    offsets = []
+    n = len(data)
+    plen = len(SIG_INELIGIBLE)
+    pos = data.find(SIG_INELIGIBLE)
+    while pos != -1:
+        next_is_ident = (pos + plen < n) and _is_ident_byte(data[pos + plen])
+        matched = False
+
+        # 1a. Protobuf descriptor (границы строки заданы байтом длины 0x0a)
+        for pref in _RENAME_DESC_PREFIXES:
+            lp = len(pref)
+            if pos >= lp and data[pos - lp:pos] == pref:
+                matched = True
+                break
+
+        # 1b. Go struct tag (следующий байт не должен быть частью идентификатора)
+        if not matched and not next_is_ident:
+            for pref in _RENAME_GOTAG_PREFIXES:
+                lp = len(pref)
+                if pos >= lp and data[pos - lp:pos] == pref:
+                    matched = True
+                    break
+
+        # 2. Запасная эвристика: целое слово + анкер в окне ±512 байт
+        if not matched and not next_is_ident:
+            prev_is_ident = pos > 0 and _is_ident_byte(data[pos - 1])
+            if not prev_is_ident:
+                win = data[max(0, pos - 512):min(n, pos + plen + 512)]
+                if any(anc in win for anc in _RENAME_CONTEXT_ANCHORS):
+                    matched = True
+
+        if matched:
+            offsets.append(pos)
+        pos = data.find(SIG_INELIGIBLE, pos + 1)
+    return offsets
+
+def apply_ineligible_rename(data: bytes) -> tuple:
+    """Заменяет только подтверждённые protobuf/Go-вхождения `ineligible` -> `inexigible`."""
+    offsets = find_ineligible_field_offsets(data)
+    if not offsets:
+        return data, 0
+    buf = bytearray(data)
+    plen = len(SIG_INELIGIBLE)
+    for pos in offsets:
+        buf[pos:pos + plen] = SIG_INEXIGIBLE
+    return bytes(buf), len(offsets)
+
 def is_admin():
     try:
         if sys.platform == "win32":
@@ -379,7 +452,7 @@ def inspect_binary_cached(bpath: str, force: bool = False) -> dict:
         res = {
             "name": fname,
             "path": bpath,
-            "ineligible": data.count(SIG_INELIGIBLE),
+            "ineligible": len(find_ineligible_field_offsets(data)),
             "inexigible": data.count(SIG_INEXIGIBLE),
             "https_proxy": data.count(SIG_HTTPS_PROXY),
             "ag_ls_proxy": data.count(SIG_AG_PROXY),
@@ -591,7 +664,8 @@ def patch_binaries():
             with open(bpath, "rb") as f:
                 data = f.read()
 
-            inel_cnt = data.count(SIG_INELIGIBLE)
+            inel_offsets = find_ineligible_field_offsets(data)
+            inel_cnt = len(inel_offsets)
             inex_cnt = data.count(SIG_INEXIGIBLE)
             proxy_cnt = data.count(SIG_HTTPS_PROXY)
             ag_proxy_cnt = data.count(SIG_AG_PROXY)
@@ -606,8 +680,8 @@ def patch_binaries():
                 new_data = data
                 changes = []
                 if inel_cnt > 0:
-                    new_data = new_data.replace(SIG_INELIGIBLE, SIG_INEXIGIBLE)
-                    changes.append(f"регион: {inel_cnt} замен")
+                    new_data, applied_inel = apply_ineligible_rename(new_data)
+                    changes.append(f"регион: {applied_inel} protobuf-полей")
                 if proxy_cnt > 0:
                     new_data = new_data.replace(SIG_HTTPS_PROXY, SIG_AG_PROXY)
                     changes.append(f"прокси-канал: {proxy_cnt} замен")
