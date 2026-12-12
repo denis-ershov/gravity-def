@@ -12,6 +12,18 @@
 - `tools/diagnostics.py` — проверка NRPT пропускается на других платформах. Таймаут, ошибка запуска PowerShell и ненулевой код выхода отображаются как сбой проверки.
 - `docs/SYSTEM_ARCHITECTURE.md` — описан общий источник статуса GUI и консольного отчёта. Миграции не требуются.
 
+## [2.8.1] — 2026-12-12
+
+### 🚑 Хотфикс: восстановлен полный патчинг `ineligible -> inexigible` (как в 2.7.0)
+
+#### 📋 Список изменённых файлов:
+* `tools/unlocker_core.py` & `crates/gravity-cli/src/patcher.rs` —
+  - Убран узкий структурный фильтр `find_ineligible_field_offsets()` (внесённый в `2.7.3`), который заменял только 3 из 29–30 вхождений `ineligible` и оставлял нетронутыми `ineligible_tiers`, `ineligibleTiers`, `ineligible_reason`, `ineligibleReason` и `account_ineligible`, из-за чего патчинг фактически не снимал геоблок без ассемблерных патчей.
+  - Восстановлена полная length-preserving замена всех вхождений `ineligible -> inexigible` (как в стабильной `2.7.0`).
+* `tools/version.py`, `crates/gravity-cli/Cargo.toml`, `AntigravityUnlocker.exe` — Обновлены до `2.8.1` и пересобраны.
+
+---
+
 ## [2.8.0] — 2026-12-12
 
 ### 🌐 Новые узлы Pereval/MagicDNS, фильтр RU-релеев, Fake-IP 240/4, WSL/SSH и DPI-диагностика
