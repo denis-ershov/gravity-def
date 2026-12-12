@@ -67,6 +67,8 @@ flowchart TD
 | **PowerShell Orchestrator** | `unlocker.ps1` | PowerShell (Windows) | Строгий native скрипт управления с поддержкой UAC само-элевации и ASCII-статусами. |
 | **POSIX Shell Script** | `tools/unlocker.sh` | Bash (`set -euo pipefail`) | Кросс-платформенный скрипт для Linux и macOS сред. |
 
+GUI и консольный отчёт используют общую классификацию результатов чтения бинарников из `tools/diagnostics.py`. Консоль выводит статус каждого файла. GUI показывает сводку и отдаёт приоритет ошибкам чтения. Проверка NRPT выполняется в Windows и завершает ожидание PowerShell по таймауту.
+
 ---
 
 ## 3. Механизм обхода ограничений (Двухуровневый In-Place Patching)

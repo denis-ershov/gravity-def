@@ -5,12 +5,27 @@ use tokio::net::TcpStream;
 use tokio::time::timeout;
 
 pub const PROXY_CANDIDATES: &[(&str, &str)] = &[
-    ("45.88.174.252",  "DE - Frankfurt (Fast Anycast)"),
-    ("94.130.180.225", "DE - Hetzner Dedicated"),
-    ("178.62.224.238", "NL - Amsterdam DigitalOcean"),
-    ("188.166.114.80", "UK - London"),
-    ("195.201.201.32", "FI - Helsinki"),
+    ("144.31.159.214",  "EU - Pereval SNI Relay"),
+    ("217.144.190.216", "DE - MagicDNS Primary"),
+    ("109.120.187.249", "FI - MagicDNS Backup"),
+    ("45.88.174.254",   "NL - Comss Fast Anycast"),
+    ("94.130.180.225",  "DE - Hetzner Dedicated"),
+    ("136.243.104.148", "DE - Hetzner Dedicated #4"),
+    ("148.251.10.155",  "DE - Hetzner Dedicated #2"),
 ];
+
+pub const KNOWN_RU_RELAY_IPS: &[&str] = &[
+    "31.31.207.68",
+    "152.228.98.30",
+    "193.233.112.67",
+    "193.233.112.68",
+    "193.233.112.88",
+    "159.194.200.33",
+];
+
+pub fn is_blocked_ru_relay(ip: &str) -> bool {
+    KNOWN_RU_RELAY_IPS.contains(&ip.trim())
+}
 
 #[derive(Debug, Clone)]
 pub struct BenchmarkResult {
@@ -59,6 +74,9 @@ pub async fn find_fastest_proxy() -> Option<BenchmarkResult> {
 
     let mut tasks = Vec::new();
     for (ip, desc) in PROXY_CANDIDATES {
+        if is_blocked_ru_relay(ip) {
+            continue;
+        }
         let ip_c = ip.to_string();
         let desc_c = desc.to_string();
         tasks.push(tokio::spawn(async move {

@@ -6,6 +6,31 @@
 
 ---
 
+## [Без релиза] — 2026-12-12
+
+- `tools/gui_app.py`, `tools/diagnostics.py` — GUI и подробный отчёт используют одну классификацию состояния бинарников. Отсутствие файлов, ошибка чтения, отсутствие сигнатур и частичное состояние отображаются отдельно. Сводка нескольких файлов показывает расхождение статусов или ошибку чтения.
+- `tools/diagnostics.py` — проверка NRPT пропускается на других платформах. Таймаут, ошибка запуска PowerShell и ненулевой код выхода отображаются как сбой проверки.
+- `docs/SYSTEM_ARCHITECTURE.md` — описан общий источник статуса GUI и консольного отчёта. Миграции не требуются.
+
+## [2.8.0] — 2026-12-12
+
+### 🌐 Новые узлы Pereval/MagicDNS, фильтр RU-релеев, Fake-IP 240/4, WSL/SSH и DPI-диагностика
+
+#### 📋 Список изменённых файлов:
+* `tools/proxy_manager.py` & `crates/gravity-cli/src/benchmark.rs` —
+  - В пул прокси добавлены свежие европейские SNI-релеи из `vezlin1 v3.2.0`: **`pereval.top` (`144.31.159.214`)** и **`magicdns.ru` (`217.144.190.216` DE, `109.120.187.249` FI)**.
+  - Добавлен чёрный список известных российских релеев `KNOWN_RU_RELAY_IPS` (`31.31.207.68`, `152.228.98.30`, `193.233.112.67/68/88`, `159.194.200.33`), чтобы они не вызывали `HTTP 400 / User location is not supported`.
+  - В `DIRECT_GOOGLE_NETS` добавлен расширенный Fake-IP диапазон TUN `240.0.0.0/4` (в дополнение к `198.18.0.0/15`).
+* `tools/diagnostics.py` —
+  - Исправлен парсер glog-меток времени в логах Antigravity 2.39/2.40 + CLI 1.5.28/1.5.30: поддерживаются строки с префиксом `ERROR: logging before google.Init:`.
+  - В `_LICENSE_RE` добавлено распознавание серверной ошибки лицензии `#3501`.
+  - В `check_tls_connectivity()` добавлена явная проверка DPI/ТСПУ-блокировки по SNI для `antigravity.google` и `antigravity-unleash.goog` с понятной рекомендацией (`zapret` или VPN/VLESS).
+* `crates/gravity-cli/src/patcher.rs` —
+  - Добавлено автообнаружение серверных установок **WSL Remote** и **Remote-SSH** на Linux (`~/.antigravity-server`, `~/.antigravity-server-insiders`, `~/.vscode-server/extensions`, `~/.vscode-server-insiders/extensions`).
+* `tools/version.py`, `crates/gravity-cli/Cargo.toml`, `AntigravityUnlocker.exe` — Обновлены до `2.8.0` и пересобраны.
+
+---
+
 ## [2.7.3] — 2026-12-08
 
 ### 🔧 Починка автообновлений Antigravity, структурный rename-фильтр и детекция контент-фильтра Google

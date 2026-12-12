@@ -149,6 +149,19 @@ pub fn find_candidate_binaries(extra_binaries: &[String]) -> Vec<PathBuf> {
             }
         }
 
+        // Автообнаружение серверных установок WSL Remote и Remote-SSH (vezlin1 v3.2.0)
+        for remote_root in [
+            format!("{}/.antigravity-server", home),
+            format!("{}/.antigravity-server-insiders", home),
+            format!("{}/.vscode-server/extensions", home),
+            format!("{}/.vscode-server-insiders/extensions", home),
+        ] {
+            let root_path = Path::new(&remote_root);
+            if root_path.is_dir() {
+                collect_remote_binaries(root_path, 4, &mut linux_paths);
+            }
+        }
+
         // Пользовательский путь AG_ROOT (для tar.gz / AppImage)
         if let Ok(custom) = std::env::var("AG_ROOT") {
             let trimmed = custom.trim();
@@ -186,6 +199,25 @@ pub fn find_candidate_binaries(extra_binaries: &[String]) -> Vec<PathBuf> {
     }
 
     candidates
+}
+
+#[allow(dead_code)]
+fn collect_remote_binaries(dir: &Path, depth: usize, out: &mut Vec<String>) {
+    if depth == 0 {
+        return;
+    }
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_file() {
+                if is_valid_binary_name(&p) {
+                    out.push(p.to_string_lossy().to_string());
+                }
+            } else if p.is_dir() {
+                collect_remote_binaries(&p, depth - 1, out);
+            }
+        }
+    }
 }
 
 fn is_valid_binary_name(path: &Path) -> bool {

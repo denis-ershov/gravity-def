@@ -6,6 +6,7 @@ import ssl
 import json
 import re
 import time
+from collections.abc import Iterable
 from pathlib import Path
 
 if sys.platform == "win32":
@@ -25,7 +26,7 @@ if current_dir not in sys.path:
 from tools.version import APP_VERSION
 from tools.unlocker_core import (
     get_binary_paths, get_daemon_status, get_daemon_info, parse_tcp_global,
-    inspect_binary_cached, SIG_INELIGIBLE, SIG_INEXIGIBLE, SIG_HTTPS_PROXY, SIG_AG_PROXY
+    inspect_binary_cached,
 )
 
 TARGET_DOMAINS = [
@@ -68,8 +69,23 @@ def check_hosts_pinning():
 def check_nrpt_rules():
     print("=" * 60)
     print("[2] Проверка таблицы правил NRPT (Windows Name Resolution Policy Table):")
-    cmd = ["powershell", "-NoProfile", "-Command", "Get-DnsClientNrptRule -ErrorAction SilentlyContinue | Select-Object Namespace, NameServers, Comment | Format-Table -AutoSize"]
-    res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="ignore")
+    if sys.platform != "win32":
+        print("  [i] Проверка NRPT доступна в Windows.")
+        return
+
+    cmd = ["powershell", "-NoProfile", "-Command", "Get-DnsClientNrptRule -ErrorAction Stop | Select-Object Namespace, NameServers, Comment | Format-Table -AutoSize"]
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="ignore", timeout=5)
+    except subprocess.TimeoutExpired:
+        print("  [-] Проверка NRPT превысила лимит ожидания.")
+        return
+    except OSError:
+        print("  [-] Не удалось запустить PowerShell для проверки NRPT.")
+        return
+    if res.returncode:
+        print(f"  [-] PowerShell завершил проверку NRPT с кодом {res.returncode}.")
+        return
+
     out = res.stdout.strip()
     if out:
         print(out)
@@ -78,7 +94,7 @@ def check_nrpt_rules():
         else:
             print("  [+] Активные правила NRPT зафиксированы.")
     else:
-        print("  [+] Правила NRPT отсутствуют (Безопасно: исключен риск fallback-утечки).")
+        print("  [i] Правила NRPT отсутствуют.")
 
 def check_dns_resolving():
     print("=" * 60)
@@ -119,6 +135,47 @@ def check_tls_connectivity():
         except Exception as e:
             print(f"  [-] TLS 443 FAIL: {domain:35} -> {e}")
 
+    # Отдельная проверка DPI-блокировки по SNI для сайта и обновлений (не входят в hosts)
+    for web_domain in ("antigravity.google", "antigravity-unleash.goog"):
+        try:
+            ctx = ssl.create_default_context()
+            with socket.create_connection((web_domain, 443), timeout=2.5) as sock:
+                with ctx.wrap_socket(sock, server_hostname=web_domain) as ssock:
+                    print(f"  [+] Сайт/обновления напрямую OK: {web_domain}")
+        except ssl.SSLEOFError:
+            print(f"  [!] DPI/ТСПУ блокировка по SNI: {web_domain} (EOF при TLS-рукопожатии)")
+            print("      Обычный hosts/SNI-прокси это не обойдёт — для сайта и автообновлений нужен zapret или VPN/VLESS.")
+        except Exception as e:
+            print(f"  [!] {web_domain}: недоступен напрямую ({type(e).__name__})")
+
+BINARY_STATUS_LABELS = {
+    "read_error": "ОШИБКА ЧТЕНИЯ",
+    "patched": "ПРОПАТЧЕН [OK]",
+    "partial": "ЧАСТИЧНЫЙ ПАТЧ",
+    "unpatched": "ТРЕБУЕТСЯ ПАТЧ",
+    "unknown": "НЕТ СИГНАТУР",
+    "missing": "ФАЙЛЫ НЕ НАЙДЕНЫ",
+    "mixed": "РАЗНЫЕ СТАТУСЫ",
+}
+
+
+def get_binary_patch_status(info: dict) -> str:
+    if "error" in info:
+        return "read_error"
+    if info["ineligible"] > 0:
+        return "partial" if info["inexigible"] > 0 else "unpatched"
+    return "patched" if info["inexigible"] > 0 else "unknown"
+
+
+def summarize_binary_patch_status(infos: Iterable[dict]) -> str:
+    statuses = {get_binary_patch_status(info) for info in infos}
+    if "read_error" in statuses:
+        return "read_error"
+    if len(statuses) > 1:
+        return "mixed"
+    return next(iter(statuses), "missing")
+
+
 def check_binary_patches():
     print("=" * 60)
     print("[5] Проверка бинарных патчей (Обход блокировки и изоляция прокси):")
@@ -129,8 +186,9 @@ def check_binary_patches():
 
     for bp in bins:
         info = inspect_binary_cached(bp)
-        if "error" in info:
-            print(f"  File: {bp} -> Ошибка чтения: {info['error']}")
+        status = get_binary_patch_status(info)
+        if status == "read_error":
+            print(f"  File: {bp} -> {BINARY_STATUS_LABELS[status]} ({info['error']})")
             continue
 
         inel = info["ineligible"]
@@ -138,13 +196,7 @@ def check_binary_patches():
         hproxy = info["https_proxy"]
         agproxy = info["ag_ls_proxy"]
 
-        status_parts = []
-        if inex > 0 and inel == 0:
-            status_parts.append("РЕГИОН: OK")
-        elif inel > 0:
-            status_parts.append("РЕГИОН: ТРЕБУЕТСЯ ПАТЧ")
-        else:
-            status_parts.append("РЕГИОН: НЕТ СИГНАТУР")
+        status_parts = [f"РЕГИОН: {BINARY_STATUS_LABELS[status]}"]
 
         if agproxy > 0:
             status_parts.append("ПРОКСИ: ИЗОЛИРОВАН (AG_LS_PROXY)")
@@ -284,12 +336,12 @@ def detect_active_vpn():
     }
 
 FRESH_LOG_SECONDS = 15 * 60  # Окно свежести событий в логах: 15 минут (vezlin1 v3.0.0)
-_GLOG_TS_RE = re.compile(r"^[IWEF](\d{2})(\d{2})\s+(\d{2}):(\d{2}):(\d{2})")
+_GLOG_TS_RE = re.compile(r"(?:^|ERROR:\s*logging before google\.Init:\s*)[IWEF](\d{2})(\d{2})\s+(\d{2}):(\d{2}):(\d{2})")
 _ISO_TS_RE = re.compile(r"(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})")
 _RATE_LIMIT_RE = re.compile(r"resource_exhausted|quota exceeded|rate.?limit|status.?code.?429|code 429", re.I)
 _VERIFY_RE = re.compile(r"verificationRequired|verification_required|verify your account", re.I)
 _SUBSCRIPTION_RE = re.compile(r"subscription.?required|google.?one|ai.?plus|ai.?pro|ai.?ultra|plan.?required|not.?subscribed|paid.?tier.?required|free.?tier.?unavailable", re.I)
-_LICENSE_RE = re.compile(r"tosViolation|no_license|license_required", re.I)
+_LICENSE_RE = re.compile(r"tosViolation|no_license|license_required|#3501", re.I)
 _SAFETY_RE = re.compile(
     r"blocked by content safety filters|flagged as potentially unsafe"
     r"|finish_reason_prohibited_content|finish_reason_generated_content_safety"

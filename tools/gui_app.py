@@ -21,14 +21,16 @@ from tools.unlocker_core import (
     clean_ide_cache, tune_tcp_stack, restore_tcp_stack, parse_tcp_global,
     install_task_daemon, uninstall_task_daemon, get_daemon_status, get_daemon_info,
     cleanup_orphaned_processes, inspect_binary_cached,
-    SIG_INELIGIBLE, SIG_INEXIGIBLE, SIG_HTTPS_PROXY, SIG_AG_PROXY
 )
 from tools.proxy_manager import (
     find_best_proxy, pin_hosts, unpin_hosts, get_current_pinned_ip,
     probe_single_host, PROXIES_POOL, watchdog_instance
 )
 from tools.backup_manager import create_backup, restore_backup, list_backups
-from tools.diagnostics import detect_model_activity, detect_active_vpn
+from tools.diagnostics import (
+    BINARY_STATUS_LABELS, detect_model_activity, detect_active_vpn,
+    summarize_binary_patch_status,
+)
 
 # Палитры тем: Catppuccin Mocha (тёмная) и Catppuccin Latte (светлая)
 THEMES = {
@@ -729,14 +731,10 @@ class AntigravityUnlockerApp(tk.Tk):
 
     def _refresh_dashboard(self, force_binary_recheck=False):
         # Все сетевые, файловые и системные проверки выполняются в фоновом потоке
-        bins = get_binary_paths()
-        all_patched = True
-        has_bins = bool(bins)
-        for b in bins:
-            info = inspect_binary_cached(b, force=force_binary_recheck)
-            if "error" in info or info.get("inexigible", 0) == 0 or info.get("ineligible", 0) > 0:
-                all_patched = False
-                break
+        binary_status = summarize_binary_patch_status(
+            inspect_binary_cached(path, force=force_binary_recheck)
+            for path in get_binary_paths()
+        )
 
         pinned_ip = get_current_pinned_ip()
         target_host = "cloudcode-pa.googleapis.com"
@@ -752,10 +750,16 @@ class AntigravityUnlockerApp(tk.Tk):
         # Все обновления виджетов Tkinter выполняются СТРОГО в главном UI-потоке
         def _apply_ui():
             t = self.theme
-            if all_patched and has_bins:
-                self.lbl_patch_status.config(text="ПРОПАТЧЕН [OK]", fg=t["ACCENT_GREEN"])
-            else:
-                self.lbl_patch_status.config(text="ТРЕБУЕТСЯ ПАТЧ", fg=t["ACCENT_RED"])
+            binary_status_colors = {
+                "read_error": "ACCENT_RED",
+                "patched": "ACCENT_GREEN",
+                "unpatched": "ACCENT_RED",
+                "missing": "TEXT_MUTED",
+            }
+            self.lbl_patch_status.config(
+                text=BINARY_STATUS_LABELS[binary_status],
+                fg=t[binary_status_colors.get(binary_status, "ACCENT_YELLOW")],
+            )
 
             if pinned_ip:
                 self.lbl_hosts_status.config(text=f"АКТИВЕН ({pinned_ip})", fg=t["ACCENT_GREEN"])

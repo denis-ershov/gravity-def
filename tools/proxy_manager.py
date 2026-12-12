@@ -9,19 +9,32 @@ import subprocess
 import threading
 import concurrent.futures
 
-# Проверенный и актуальный пул стабильных зарубежных SNI-прокси (Германия, Нидерланды)
-# Исключены нестабильные и отключенные узлы (111.88.96.50, 95.182.120.241, 45.155.204.190)
+# Проверенный и актуальный пул стабильных зарубежных SNI-прокси (Pereval, MagicDNS, Hetzner, Comss)
+# Исключены нестабильные и RU-релеи (111.88.96.50, 95.182.120.241, 45.155.204.190, 31.31.207.68)
 PROXIES_POOL = [
-    {"name": "hetzner-node-de-1", "ip": "94.130.180.225", "country": "DE"},
-    {"name": "hetzner-node-de-2", "ip": "148.251.10.155", "country": "DE"},
-    {"name": "hetzner-node-de-3", "ip": "188.40.142.18",  "country": "DE"},
-    {"name": "hetzner-node-de-4", "ip": "136.243.104.148", "country": "DE"},
-    {"name": "hetzner-node-de-5", "ip": "168.119.141.192", "country": "DE"},
-    {"name": "comss-node-nl-1",   "ip": "45.88.174.254",  "country": "NL"},
-    {"name": "comss-node-nl-2",   "ip": "45.88.174.253",  "country": "NL"},
-    {"name": "comss-node-nl-3",   "ip": "45.88.174.252",  "country": "NL"},
-    {"name": "comss-node-nl-4",   "ip": "45.88.174.251",  "country": "NL"},
+    {"name": "pereval-node-eu-1",  "ip": "144.31.159.214",  "country": "EU"},
+    {"name": "magicdns-node-de-1", "ip": "217.144.190.216", "country": "DE"},
+    {"name": "magicdns-node-fi-1", "ip": "109.120.187.249", "country": "FI"},
+    {"name": "hetzner-node-de-1",  "ip": "94.130.180.225",  "country": "DE"},
+    {"name": "hetzner-node-de-2",  "ip": "148.251.10.155",  "country": "DE"},
+    {"name": "hetzner-node-de-3",  "ip": "188.40.142.18",   "country": "DE"},
+    {"name": "hetzner-node-de-4",  "ip": "136.243.104.148", "country": "DE"},
+    {"name": "hetzner-node-de-5",  "ip": "168.119.141.192", "country": "DE"},
+    {"name": "comss-node-nl-1",    "ip": "45.88.174.254",   "country": "NL"},
+    {"name": "comss-node-nl-2",    "ip": "45.88.174.253",   "country": "NL"},
+    {"name": "comss-node-nl-3",    "ip": "45.88.174.252",   "country": "NL"},
+    {"name": "comss-node-nl-4",    "ip": "45.88.174.251",   "country": "NL"},
 ]
+
+# Известные российские и проблемные релеи, вызывающие HTTP 400 / User location is not supported (vezlin1 v3.2.0)
+KNOWN_RU_RELAY_IPS = frozenset({
+    "31.31.207.68",
+    "152.228.98.30",
+    "193.233.112.67",
+    "193.233.112.68",
+    "193.233.112.88",
+    "159.194.200.33",
+})
 
 SNI_HOSTS = [
     "cloudcode-pa.googleapis.com",
@@ -30,7 +43,7 @@ SNI_HOSTS = [
     "aicode.googleapis.com",
 ]
 
-# Точные CIDR-сети прямого Google Front End + FakeIP (подход vezlin1 v3.1.0 + Asalio123 v3.0.0)
+# Точные CIDR-сети прямого Google Front End + FakeIP (подход vezlin1 v3.2.0 + Asalio123 v3.0.0)
 DIRECT_GOOGLE_NETS = tuple(ipaddress.ip_network(cidr) for cidr in (
     "172.217.0.0/16",
     "142.250.0.0/15",
@@ -42,11 +55,18 @@ DIRECT_GOOGLE_NETS = tuple(ipaddress.ip_network(cidr) for cidr in (
     "209.85.128.0/17",
     "172.253.0.0/16",
     "192.178.0.0/15",
-    "198.18.0.0/15",  # FakeIP диапазон VPN (Clash/sing-box)
+    "198.18.0.0/15",  # FakeIP диапазон VPN (Clash/Mihomo/sing-box)
+    "240.0.0.0/4",    # Расширенный FakeIP диапазон TUN (vezlin1 v3.2.0)
 ))
 
+def is_ru_relay_ip(ip: str) -> bool:
+    """Проверяет, входит ли IP в список известных RU-релеев."""
+    return str(ip).strip() in KNOWN_RU_RELAY_IPS
+
 def is_direct_google_ip(ip: str) -> bool:
-    """Проверяет, является ли IP прямым адресом Google или FakeIP (риск passthrough-утечки в РФ)."""
+    """Проверяет, является ли IP прямым адресом Google, FakeIP или известным RU-релеем."""
+    if is_ru_relay_ip(ip):
+        return True
     try:
         addr = ipaddress.ip_address(ip)
         return any(addr in net for net in DIRECT_GOOGLE_NETS)
