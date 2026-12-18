@@ -8,6 +8,10 @@ pub const SIG_INELIGIBLE: &[u8] = b"ineligible";
 pub const SIG_INEXIGIBLE: &[u8] = b"inexigible";
 pub const SIG_HTTPS_PROXY: &[u8] = b"https_proxy";
 pub const SIG_AG_PROXY: &[u8] = b"AG_LS_PROXY";
+pub const SIG_LICENSE_REQ: &[u8] = b"license_required";
+pub const SIG_LICENXE_REQ: &[u8] = b"licenxe_required";
+pub const SIG_LICENSE_CAMEL: &[u8] = b"licenseRequired";
+pub const SIG_LICENXE_CAMEL: &[u8] = b"licenxeRequired";
 
 #[derive(Debug, Clone, Default)]
 #[allow(dead_code)]
@@ -305,7 +309,10 @@ pub fn apply_patch(path: &Path) -> Result<bool> {
     }
 
     let status = inspect_binary(path)?;
-    if status.ineligible == 0 && status.https_proxy == 0 {
+    let has_license_sig = fs::read(path)
+        .map(|b| count_occurrences(&b, SIG_LICENSE_REQ) + count_occurrences(&b, SIG_LICENSE_CAMEL))
+        .unwrap_or(0) > 0;
+    if status.ineligible == 0 && status.https_proxy == 0 && !has_license_sig {
         if status.inexigible > 0 {
             println!("  {} {}: Already patched (inexigible: {}, AG_LS_PROXY: {}).", "[i]".cyan(), file_name, status.inexigible, status.ag_proxy);
         } else {
@@ -321,12 +328,27 @@ pub fn apply_patch(path: &Path) -> Result<bool> {
             let mut mmap = unsafe { MmapMut::map_mut(&file)? };
 
             let mut inel_replaced = 0;
+            let mut lic_replaced = 0;
             let mut proxy_replaced = 0;
 
             for i in 0..mmap.len().saturating_sub(SIG_INELIGIBLE.len() - 1) {
                 if &mmap[i..i + SIG_INELIGIBLE.len()] == SIG_INELIGIBLE {
                     mmap[i..i + SIG_INELIGIBLE.len()].copy_from_slice(SIG_INEXIGIBLE);
                     inel_replaced += 1;
+                }
+            }
+
+            for i in 0..mmap.len().saturating_sub(SIG_LICENSE_REQ.len() - 1) {
+                if &mmap[i..i + SIG_LICENSE_REQ.len()] == SIG_LICENSE_REQ {
+                    mmap[i..i + SIG_LICENSE_REQ.len()].copy_from_slice(SIG_LICENXE_REQ);
+                    lic_replaced += 1;
+                }
+            }
+
+            for i in 0..mmap.len().saturating_sub(SIG_LICENSE_CAMEL.len() - 1) {
+                if &mmap[i..i + SIG_LICENSE_CAMEL.len()] == SIG_LICENSE_CAMEL {
+                    mmap[i..i + SIG_LICENSE_CAMEL.len()].copy_from_slice(SIG_LICENXE_CAMEL);
+                    lic_replaced += 1;
                 }
             }
 
@@ -342,10 +364,11 @@ pub fn apply_patch(path: &Path) -> Result<bool> {
             drop(file);
             resign_macos_if_needed(path);
             println!(
-                "  {} {}: Patched successfully (region: {} replaced, proxy-channel: {} replaced).",
+                "  {} {}: Patched successfully (region: {}, license 2.40: {}, proxy-channel: {}).",
                 "[+]".green().bold(),
                 file_name,
                 inel_replaced,
+                lic_replaced,
                 proxy_replaced
             );
             Ok(true)
@@ -354,8 +377,11 @@ pub fn apply_patch(path: &Path) -> Result<bool> {
             // На Unix (Linux/Docker/macOS) обходим ETXTBSY (Text file busy) через атомарный tmp + rename!
             let mut bytes = fs::read(path)?;
             let inel_cnt = count_occurrences(&bytes, SIG_INELIGIBLE);
+            let lic_cnt = count_occurrences(&bytes, SIG_LICENSE_REQ) + count_occurrences(&bytes, SIG_LICENSE_CAMEL);
             let proxy_cnt = count_occurrences(&bytes, SIG_HTTPS_PROXY);
             replace_slice_inplace(&mut bytes, SIG_INELIGIBLE, SIG_INEXIGIBLE);
+            replace_slice_inplace(&mut bytes, SIG_LICENSE_REQ, SIG_LICENXE_REQ);
+            replace_slice_inplace(&mut bytes, SIG_LICENSE_CAMEL, SIG_LICENXE_CAMEL);
             replace_slice_inplace(&mut bytes, SIG_HTTPS_PROXY, SIG_AG_PROXY);
 
             if cfg!(unix) {
@@ -363,10 +389,11 @@ pub fn apply_patch(path: &Path) -> Result<bool> {
                     Ok(()) => {
                         resign_macos_if_needed(path);
                         println!(
-                            "  {} {}: Patched atomically without stopping container/process (region: {}, proxy: {}).",
+                            "  {} {}: Patched atomically without stopping container/process (region: {}, license 2.40: {}, proxy: {}).",
                             "[+]".green().bold(),
                             file_name,
                             inel_cnt,
+                            lic_cnt,
                             proxy_cnt
                         );
                         return Ok(true);
@@ -409,6 +436,18 @@ pub fn rollback_patch(path: &Path) -> Result<bool> {
                 }
             }
 
+            for i in 0..mmap.len().saturating_sub(SIG_LICENXE_REQ.len() - 1) {
+                if &mmap[i..i + SIG_LICENXE_REQ.len()] == SIG_LICENXE_REQ {
+                    mmap[i..i + SIG_LICENXE_REQ.len()].copy_from_slice(SIG_LICENSE_REQ);
+                }
+            }
+
+            for i in 0..mmap.len().saturating_sub(SIG_LICENXE_CAMEL.len() - 1) {
+                if &mmap[i..i + SIG_LICENXE_CAMEL.len()] == SIG_LICENXE_CAMEL {
+                    mmap[i..i + SIG_LICENXE_CAMEL.len()].copy_from_slice(SIG_LICENSE_CAMEL);
+                }
+            }
+
             for i in 0..mmap.len().saturating_sub(SIG_AG_PROXY.len() - 1) {
                 if &mmap[i..i + SIG_AG_PROXY.len()] == SIG_AG_PROXY {
                     mmap[i..i + SIG_AG_PROXY.len()].copy_from_slice(SIG_HTTPS_PROXY);
@@ -433,6 +472,8 @@ pub fn rollback_patch(path: &Path) -> Result<bool> {
             if cfg!(unix) {
                 if let Ok(mut bytes) = fs::read(path) {
                     replace_slice_inplace(&mut bytes, SIG_INEXIGIBLE, SIG_INELIGIBLE);
+                    replace_slice_inplace(&mut bytes, SIG_LICENXE_REQ, SIG_LICENSE_REQ);
+                    replace_slice_inplace(&mut bytes, SIG_LICENXE_CAMEL, SIG_LICENSE_CAMEL);
                     replace_slice_inplace(&mut bytes, SIG_AG_PROXY, SIG_HTTPS_PROXY);
                     if atomic_replace_file(path, &bytes).is_ok() {
                         resign_macos_if_needed(path);

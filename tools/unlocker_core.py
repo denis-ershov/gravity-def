@@ -18,6 +18,7 @@ if current_dir not in sys.path:
     sys.path.insert(0, current_dir)
 
 from tools.version import APP_VERSION
+from tools.proc_utils import run_hidden
 from tools.backup_manager import (
     create_backup, restore_backup, list_backups, BACKUP_ROOT,
     compute_sha256, record_patch_journal, clear_journal_entry, load_patch_journal
@@ -31,10 +32,14 @@ DEFAULT_BACKEND_URL = "https://daily-cloudcode-pa.googleapis.com"
 TASK_NAME = "AntigravityUnlockerDaemon"
 
 # Binary patching literals (length-preserving!)
-SIG_INELIGIBLE = b"ineligible"   # 10 bytes
-SIG_INEXIGIBLE = b"inexigible"   # 10 bytes
-SIG_HTTPS_PROXY = b"https_proxy" # 11 bytes
-SIG_AG_PROXY    = b"AG_LS_PROXY" # 11 bytes
+SIG_INELIGIBLE     = b"ineligible"       # 10 bytes
+SIG_INEXIGIBLE     = b"inexigible"       # 10 bytes
+SIG_HTTPS_PROXY    = b"https_proxy"      # 11 bytes
+SIG_AG_PROXY       = b"AG_LS_PROXY"      # 11 bytes
+SIG_LICENSE_REQ    = b"license_required" # 16 bytes (Antigravity 2.40 plans gate)
+SIG_LICENXE_REQ    = b"licenxe_required" # 16 bytes
+SIG_LICENSE_CAMEL  = b"licenseRequired"  # 15 bytes (protobuf json_name)
+SIG_LICENXE_CAMEL  = b"licenxeRequired"  # 15 bytes
 
 def is_admin():
     try:
@@ -461,7 +466,7 @@ def safe_terminate_process(proc_name: str) -> None:
                 pass
     except Exception:
         if target_name not in ("antigravity.exe", "antigravity ide.exe"):
-            subprocess.run(["taskkill", "/F", "/IM", proc_name], capture_output=True)
+            run_hidden(["taskkill", "/F", "/IM", proc_name], capture_output=True)
 
 def sync_agy_sidecar_metadata(bpath: str, orig_stat, new_data: bytes) -> None:
     """
@@ -595,8 +600,9 @@ def patch_binaries():
             inex_cnt = data.count(SIG_INEXIGIBLE)
             proxy_cnt = data.count(SIG_HTTPS_PROXY)
             ag_proxy_cnt = data.count(SIG_AG_PROXY)
+            lic_cnt = data.count(SIG_LICENSE_REQ) + data.count(SIG_LICENSE_CAMEL)
 
-            need_patch = (inel_cnt > 0) or (proxy_cnt > 0)
+            need_patch = (inel_cnt > 0) or (proxy_cnt > 0) or (lic_cnt > 0)
             if need_patch:
                 orig_hash = hashlib.sha256(data).hexdigest()
                 # Безопасно завершаем конкурирующие процессы (кроме собственного дерева)
@@ -608,6 +614,10 @@ def patch_binaries():
                 if inel_cnt > 0:
                     new_data = new_data.replace(SIG_INELIGIBLE, SIG_INEXIGIBLE)
                     changes.append(f"регион: {inel_cnt} замен")
+                if lic_cnt > 0:
+                    new_data = new_data.replace(SIG_LICENSE_REQ, SIG_LICENXE_REQ)
+                    new_data = new_data.replace(SIG_LICENSE_CAMEL, SIG_LICENXE_CAMEL)
+                    changes.append(f"лицензия 2.40: {lic_cnt} замен")
                 if proxy_cnt > 0:
                     new_data = new_data.replace(SIG_HTTPS_PROXY, SIG_AG_PROXY)
                     changes.append(f"прокси-канал: {proxy_cnt} замен")
@@ -664,12 +674,15 @@ def unpatch_binaries():
 
             inex_cnt = data.count(SIG_INEXIGIBLE)
             ag_proxy_cnt = data.count(SIG_AG_PROXY)
+            licx_cnt = data.count(SIG_LICENXE_REQ) + data.count(SIG_LICENXE_CAMEL)
 
-            if inex_cnt > 0 or ag_proxy_cnt > 0:
+            if inex_cnt > 0 or ag_proxy_cnt > 0 or licx_cnt > 0:
                 safe_terminate_process(fname)
                 time.sleep(0.6)
 
                 new_data = data.replace(SIG_INEXIGIBLE, SIG_INELIGIBLE)
+                new_data = new_data.replace(SIG_LICENXE_REQ, SIG_LICENSE_REQ)
+                new_data = new_data.replace(SIG_LICENXE_CAMEL, SIG_LICENSE_CAMEL)
                 new_data = new_data.replace(SIG_AG_PROXY, SIG_HTTPS_PROXY)
 
                 try:
@@ -678,7 +691,7 @@ def unpatch_binaries():
                     sync_agy_sidecar_metadata(bpath, orig_stat, new_data)
                     invalidate_binary_cache(bpath)
                     clear_journal_entry(bpath)
-                    print(f"  [+] {fname}: Полностью откачен обратно (регион: {inex_cnt}, прокси: {ag_proxy_cnt}).")
+                    print(f"  [+] {fname}: Полностью откачен обратно (регион: {inex_cnt}, лицензия: {licx_cnt}, прокси: {ag_proxy_cnt}).")
                 except PermissionError:
                     print(f"  [!] {fname}: Файл заблокирован активным процессом. Закройте IDE для отката.")
         except Exception as e:
@@ -734,10 +747,9 @@ def parse_tcp_global():
     Поддерживает английскую и русскую локали Windows, а также работу из --windowed .exe.
     """
     try:
-        res = subprocess.run(
+        res = run_hidden(
             ["netsh", "int", "tcp", "show", "global"],
-            capture_output=True,
-            creationflags=_NO_WINDOW
+            capture_output=True
         )
         if res.returncode != 0 or not res.stdout:
             return {}
@@ -810,7 +822,7 @@ def tune_tcp_stack(enable=True):
         logs = []
         for key, val in commands:
             cmd = ["netsh", "int", "tcp", "set", "global", f"{key}={val}"]
-            res = subprocess.run(cmd, capture_output=True, text=True, errors="ignore")
+            res = run_hidden(cmd, capture_output=True, text=True, errors="ignore")
             if res.returncode == 0:
                 logs.append(f"{key}={val}")
 
@@ -832,13 +844,13 @@ def restore_tcp_stack():
             for k, v in snapshot.items():
                 if "auto-tuning" in k or "autotuning" in k:
                     val = v if v in ("normal", "disabled", "highlyrestricted", "restricted", "experimental") else "normal"
-                    subprocess.run(["netsh", "int", "tcp", "set", "global", f"autotuninglevel={val}"], capture_output=True)
+                    run_hidden(["netsh", "int", "tcp", "set", "global", f"autotuninglevel={val}"], capture_output=True)
                 elif "fast open" in k or "fastopen" in k:
                     val = "enabled" if "enabled" in v else "disabled"
-                    subprocess.run(["netsh", "int", "tcp", "set", "global", f"fastopen={val}"], capture_output=True)
+                    run_hidden(["netsh", "int", "tcp", "set", "global", f"fastopen={val}"], capture_output=True)
                 elif "ecn" in k:
                     val = "enabled" if "enabled" in v else "disabled"
-                    subprocess.run(["netsh", "int", "tcp", "set", "global", f"ecncapability={val}"], capture_output=True)
+                    run_hidden(["netsh", "int", "tcp", "set", "global", f"ecncapability={val}"], capture_output=True)
 
             print("  [+] Параметры TCP успешно возвращены в исходное состояние.")
             return True
@@ -847,7 +859,7 @@ def restore_tcp_stack():
             return False
     else:
         # Стандартные сбросы
-        subprocess.run(["netsh", "int", "tcp", "set", "global", "autotuninglevel=normal"], capture_output=True)
+        run_hidden(["netsh", "int", "tcp", "set", "global", "autotuninglevel=normal"], capture_output=True)
         return True
 
 def _get_daemon_action_parts():
@@ -939,10 +951,9 @@ $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoi
 Register-ScheduledTask -TaskName '{TASK_NAME}' -Action $action -Trigger @($tLogon, $tRepeat) -Principal $principal -Settings $settings -Force | Out-Null
 """
     try:
-        res = subprocess.run(
+        res = run_hidden(
             ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_script],
-            capture_output=True, text=True, encoding="utf-8", errors="ignore",
-            creationflags=_NO_WINDOW
+            capture_output=True, text=True, encoding="utf-8", errors="ignore"
         )
         if res.returncode == 0:
             print(f"  [+] Фоновый автопатчер установлен (Задача: {TASK_NAME}, RunLevel: Highest, триггер: Вход + каждые 15 мин).")
@@ -950,8 +961,8 @@ Register-ScheduledTask -TaskName '{TASK_NAME}' -Action $action -Trigger @($tLogo
 
         # Fallback через schtasks с обязательным /rl HIGHEST
         cmd_action = f'"{exe}" {args_str}'
-        subprocess.run(["schtasks", "/delete", "/tn", TASK_NAME, "/f"], capture_output=True, creationflags=_NO_WINDOW)
-        res2 = subprocess.run(
+        run_hidden(["schtasks", "/delete", "/tn", TASK_NAME, "/f"], capture_output=True)
+        res2 = run_hidden(
             [
                 "schtasks", "/create", "/tn", TASK_NAME,
                 "/tr", cmd_action,
@@ -959,8 +970,7 @@ Register-ScheduledTask -TaskName '{TASK_NAME}' -Action $action -Trigger @($tLogo
                 "/rl", "HIGHEST",
                 "/f"
             ],
-            capture_output=True, text=True, errors="ignore",
-            creationflags=_NO_WINDOW
+            capture_output=True, text=True, errors="ignore"
         )
         if res2.returncode == 0:
             print(f"  [+] Фоновый автопатчер установлен через schtasks (Задача: {TASK_NAME}, RunLevel: HIGHEST, каждые 15 мин).")
@@ -989,10 +999,9 @@ def uninstall_task_daemon():
     if sys.platform != "win32":
         return True
     try:
-        res = subprocess.run(
+        res = run_hidden(
             ["schtasks", "/delete", "/tn", TASK_NAME, "/f"],
-            capture_output=True, text=True, errors="ignore",
-            creationflags=_NO_WINDOW
+            capture_output=True, text=True, errors="ignore"
         )
         if res.returncode == 0:
             print(f"  [+] Задача {TASK_NAME} успешно удалена из Планировщика Windows.")
@@ -1018,10 +1027,10 @@ def get_daemon_info() -> dict:
             f"if ($t) {{ $i = Get-ScheduledTaskInfo -TaskName '{TASK_NAME}' -ErrorAction SilentlyContinue; "
             f"@{{ installed=$true; last_result=$i.LastTaskResult; run_level=$t.Principal.RunLevel.ToString() }} | ConvertTo-Json -Compress }}"
         )
-        res = subprocess.run(
+        res = run_hidden(
             ["powershell", "-NoProfile", "-Command", ps],
             capture_output=True, text=True, encoding="utf-8", errors="ignore",
-            creationflags=_NO_WINDOW, timeout=4
+            timeout=4
         )
         out = res.stdout.strip()
         if out:
@@ -1038,10 +1047,9 @@ def get_daemon_info() -> dict:
         pass
 
     try:
-        res = subprocess.run(
+        res = run_hidden(
             ["schtasks", "/query", "/tn", TASK_NAME],
-            capture_output=True, text=True, errors="ignore",
-            creationflags=_NO_WINDOW
+            capture_output=True, text=True, errors="ignore"
         )
         info["installed"] = (res.returncode == 0)
     except Exception:
@@ -1147,13 +1155,13 @@ def configure_ide_settings(backend_url=DEFAULT_BACKEND_URL):
 
 def configure_env_vars(backend_url=DEFAULT_BACKEND_URL):
     cmd = f'[Environment]::SetEnvironmentVariable("CLOUD_CODE_URL", "{backend_url}", "User")'
-    subprocess.run(["powershell", "-NoProfile", "-Command", cmd], capture_output=True)
+    run_hidden(["powershell", "-NoProfile", "-Command", cmd], capture_output=True)
     os.environ["CLOUD_CODE_URL"] = backend_url
     print(f"  [+] Переменная окружения CLOUD_CODE_URL установлена ({backend_url}).")
 
 def remove_env_vars():
     cmd = '[Environment]::SetEnvironmentVariable("CLOUD_CODE_URL", $null, "User")'
-    subprocess.run(["powershell", "-NoProfile", "-Command", cmd], capture_output=True)
+    run_hidden(["powershell", "-NoProfile", "-Command", cmd], capture_output=True)
     if "CLOUD_CODE_URL" in os.environ:
         del os.environ["CLOUD_CODE_URL"]
     print("  [+] Переменная окружения CLOUD_CODE_URL удалена.")
@@ -1161,7 +1169,7 @@ def remove_env_vars():
 def set_ipv4_priority(enable=True):
     val = "46" if enable else "35"
     cmd = ["netsh", "interface", "ipv6", "set", "prefixpolicy", "::ffff:0:0/96", val, "4"]
-    subprocess.run(cmd, capture_output=True)
+    run_hidden(cmd, capture_output=True)
     status = "включен" if enable else "сброшен"
     print(f"  [+] Приоритет IPv4 над IPv6: {status}.")
 
@@ -1209,7 +1217,7 @@ def execute_unlock(auto_find_proxy=True, target_ip=None, custom_worker_url=None)
     configure_env_vars(backend_url)
     set_ipv4_priority(True)
     tune_tcp_stack(True)
-    subprocess.run(["ipconfig", "/flushdns"], capture_output=True)
+    run_hidden(["ipconfig", "/flushdns"], capture_output=True)
 
     print("\n" + "=" * 60)
     print("[УСПЕХ] Разблокировка успешно завершена! Antigravity готова к работе.")
@@ -1255,7 +1263,7 @@ def execute_rollback(remove_daemon=True):
                 print(f"  [-] Ошибка этапа отката: {e}")
 
     print("\n[*] Очистка DNS кэша...")
-    subprocess.run(["ipconfig", "/flushdns"], capture_output=True)
+    run_hidden(["ipconfig", "/flushdns"], capture_output=True)
 
     print("\n" + "=" * 60)
     print("[УСПЕХ] Система полностью возвращена в исходное состояние.")

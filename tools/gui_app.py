@@ -705,10 +705,10 @@ class AntigravityUnlockerApp(tk.Tk):
             def _push_worker():
                 self.log("\n" + "=" * 50)
                 self.log(f"🚀 Публикация проекта на GitHub ({url})...")
-                import subprocess
-                subprocess.run(["git", "remote", "remove", "origin"], capture_output=True)
-                subprocess.run(["git", "remote", "add", "origin", url], capture_output=True)
-                res = subprocess.run(["git", "push", "-u", "origin", "main"], capture_output=True, text=True)
+                from tools.proc_utils import run_hidden
+                run_hidden(["git", "remote", "remove", "origin"], capture_output=True)
+                run_hidden(["git", "remote", "add", "origin", url], capture_output=True)
+                res = run_hidden(["git", "push", "-u", "origin", "main"], capture_output=True, text=True)
                 if res.returncode == 0:
                     self.log("🎉 [УСПЕХ] Проект успешно опубликован на GitHub!")
                     self.log(f"  Ссылка: {url.replace('.git', '')}")

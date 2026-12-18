@@ -1,6 +1,7 @@
 import os
 import sys
 import subprocess
+from tools.proc_utils import run_hidden
 
 HOSTS_PATH = os.path.join(os.environ.get("SystemRoot", "C:\\Windows"), "System32", "drivers", "etc", "hosts")
 
@@ -53,7 +54,7 @@ def apply_hosts_pin():
         with open(HOSTS_PATH, "w", encoding="utf-8") as f:
             f.write(new_content)
         print("  [+] Hosts файл успешно обновлен с привязкой к активному прокси 45.88.174.254!")
-        subprocess.run(["ipconfig", "/flushdns"], capture_output=True)
+        run_hidden(["ipconfig", "/flushdns"], capture_output=True)
         return True
     except PermissionError:
         print("  [-] Требуются права Администратора для записи в hosts файл.")
@@ -88,7 +89,7 @@ def remove_hosts_pin():
         with open(HOSTS_PATH, "w", encoding="utf-8") as f:
             f.write(new_content)
         print("  [+] Записи анлокера удалены из hosts.")
-        subprocess.run(["ipconfig", "/flushdns"], capture_output=True)
+        run_hidden(["ipconfig", "/flushdns"], capture_output=True)
         return True
     except Exception as e:
         print(f"  [-] Ошибка записи: {e}")

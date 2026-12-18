@@ -12,6 +12,24 @@
 - `tools/diagnostics.py` — проверка NRPT пропускается на других платформах. Таймаут, ошибка запуска PowerShell и ненулевой код выхода отображаются как сбой проверки.
 - `docs/SYSTEM_ARCHITECTURE.md` — описан общий источник статуса GUI и консольного отчёта. Миграции не требуются.
 
+## [2.9.0] — 2026-12-18
+
+### 🔇 Полное устранение мелькающих окон PowerShell/CMD + гейт `license_required` (Antigravity 2.40)
+
+#### 📋 Список изменённых и созданных файлов:
+* `tools/proc_utils.py` (новый) — Единая кросс-платформенная обёртка `run_hidden()`, которая на Windows всегда передаёт `CREATE_NO_WINDOW` и `STARTUPINFO(STARTF_USESHOWWINDOW, SW_HIDE)`.
+* `tools/diagnostics.py`, `tools/unlocker_core.py`, `tools/proxy_manager.py`, `tools/backup_manager.py`, `tools/pin_hosts.py`, `tools/gui_app.py` —
+  - Все системные вызовы (`powershell`, `netsh`, `ipconfig`, `schtasks`, `taskkill`, `git`) переведены на `run_hidden()`. Полностью убраны всплывающие окна PowerShell при работе VPN Watchdog (каждые 20 сек), обновлении дашборда и фонового автопатчера.
+* `tools/unlocker_core.py` & `crates/gravity-cli/src/patcher.rs` —
+  - Добавлен второй length-preserving rename-гейт из `agy-unlock v2.4.7` для Antigravity 2.40: `license_required → licenxe_required` (16 байт) и `licenseRequired → licenxeRequired` (15 байт) с полным откатом и сохранением `LicenseRequiredInfo`.
+* `tools/diagnostics.py` —
+  - Добавлено распознавание `loadcodeassist response has no paid tier`, `plans of the unified session: 0 listed`, `HTTP 402` (`SUBSCRIPTION_REQUIRED`) и `licenxe_required` (подход `confeden v2.41.2` + `agy-unlock v2.4.7`).
+* `tools/proxy_manager.py` —
+  - Добавлено сохранение исходной кодировки системного файла `hosts` (`UTF-8`, `UTF-8-SIG`, `UTF-16-LE`, `UTF-16-BE`) при чтении и записи (подход `confeden v2.41`).
+* `tools/version.py`, `crates/gravity-cli/Cargo.toml`, `AntigravityUnlocker.exe` — Обновлены до `2.9.0` и пересобраны.
+
+---
+
 ## [2.8.1] — 2026-12-12
 
 ### 🚑 Хотфикс: восстановлен полный патчинг `ineligible -> inexigible` (как в 2.7.0)

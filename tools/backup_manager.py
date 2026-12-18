@@ -4,6 +4,7 @@ import shutil
 import json
 import time
 import hashlib
+from tools.proc_utils import run_hidden
 import subprocess
 from datetime import datetime
 
@@ -124,7 +125,7 @@ def create_backup(label="auto"):
     # Бэкап правил NRPT
     try:
         cmd = ["powershell", "-NoProfile", "-Command", "Get-DnsClientNrptRule -ErrorAction SilentlyContinue | Select-Object Namespace, NameServers, Comment | ConvertTo-Json -Depth 3"]
-        res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="ignore")
+        res = run_hidden(cmd, capture_output=True, text=True, encoding="utf-8", errors="ignore")
         if res.returncode == 0 and res.stdout.strip():
             manifest["nrpt_rules"] = json.loads(res.stdout)
     except Exception as e:
@@ -172,8 +173,8 @@ def restore_backup(backup_path=None):
     restored_count = 0
 
     # Закрываем процессы перед восстановлением файлов
-    subprocess.run(["taskkill", "/F", "/IM", "language_server.exe"], capture_output=True)
-    subprocess.run(["taskkill", "/F", "/IM", "language_server_windows_x64.exe"], capture_output=True)
+    run_hidden(["taskkill", "/F", "/IM", "language_server.exe"], capture_output=True)
+    run_hidden(["taskkill", "/F", "/IM", "language_server_windows_x64.exe"], capture_output=True)
     time.sleep(0.5)
 
     journal = load_patch_journal()
@@ -201,7 +202,7 @@ def restore_backup(backup_path=None):
                 print(f"  [-] Ошибка восстановления {orig_path}: {e}")
 
     # Очистка DNS кэша
-    subprocess.run(["ipconfig", "/flushdns"], capture_output=True)
+    run_hidden(["ipconfig", "/flushdns"], capture_output=True)
     print(f"[+] Восстановлено файлов: {restored_count}")
     return True
 

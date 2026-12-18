@@ -8,6 +8,7 @@ import ipaddress
 import subprocess
 import threading
 import concurrent.futures
+from tools.proc_utils import run_hidden
 
 # Проверенный и актуальный пул стабильных зарубежных SNI-прокси (Pereval, MagicDNS, Hetzner, Comss)
 # Исключены нестабильные и RU-релеи (111.88.96.50, 95.182.120.241, 45.155.204.190, 31.31.207.68)
@@ -77,12 +78,12 @@ def flush_os_dns_cache() -> None:
     """Кросс-платформенная очистка системного DNS-кэша (Windows / macOS / Linux)."""
     try:
         if sys.platform == "win32":
-            subprocess.run(["ipconfig", "/flushdns"], capture_output=True, creationflags=_NO_WINDOW)
+            run_hidden(["ipconfig", "/flushdns"], capture_output=True)
         elif sys.platform == "darwin":
-            subprocess.run(["dscacheutil", "-flushcache"], capture_output=True)
-            subprocess.run(["killall", "-HUP", "mDNSResponder"], capture_output=True)
+            run_hidden(["dscacheutil", "-flushcache"], capture_output=True)
+            run_hidden(["killall", "-HUP", "mDNSResponder"], capture_output=True)
         else:
-            subprocess.run(["resolvectl", "flush-caches"], capture_output=True)
+            run_hidden(["resolvectl", "flush-caches"], capture_output=True)
     except Exception:
         pass
 
@@ -248,13 +249,35 @@ def clean_leaking_nrpt_rules():
     Clear-DnsClientCache;
     """
     try:
-        res = subprocess.run(["powershell", "-NoProfile", "-Command", ps_cmd], capture_output=True, text=True, creationflags=_NO_WINDOW)
+        res = run_hidden(["powershell", "-NoProfile", "-Command", ps_cmd], capture_output=True, text=True)
         return res.returncode == 0
     except Exception:
         return False
 
-def _write_hosts_safe(new_content: str) -> None:
-    """Атомарная запись hosts с временным снятием атрибута Read-Only (Windows)."""
+def _detect_hosts_encoding(raw: bytes) -> str:
+    """Определяет исходную кодировку файла hosts (подход confeden v2.41), чтобы не портить UTF-16/BOM."""
+    if raw.startswith(b"\xff\xfe"):
+        return "utf-16-le"
+    if raw.startswith(b"\xfe\xff"):
+        return "utf-16-be"
+    if raw.startswith(b"\xef\xbb\xbf"):
+        return "utf-8-sig"
+    return "utf-8"
+
+def _read_hosts_preserving_encoding():
+    """Читает hosts и возвращает (text, encoding)."""
+    with open(HOSTS_PATH, "rb") as f:
+        raw = f.read()
+    enc = _detect_hosts_encoding(raw)
+    try:
+        text = raw.decode(enc)
+    except UnicodeDecodeError:
+        enc = "utf-8"
+        text = raw.decode("utf-8", errors="ignore")
+    return text, enc
+
+def _write_hosts_safe(new_content: str, encoding: str = "utf-8") -> None:
+    """Атомарная запись hosts с сохранением исходной кодировки и временным снятием Read-Only."""
     was_readonly = False
     if os.path.exists(HOSTS_PATH):
         try:
@@ -265,8 +288,14 @@ def _write_hosts_safe(new_content: str) -> None:
         except Exception:
             pass
     try:
-        with open(HOSTS_PATH, "w", encoding="utf-8") as f:
-            f.write(new_content)
+        if encoding == "utf-16-le":
+            payload = b"\xff\xfe" + new_content.encode("utf-16-le")
+        elif encoding == "utf-16-be":
+            payload = b"\xfe\xff" + new_content.encode("utf-16-be")
+        else:
+            payload = new_content.encode(encoding)
+        with open(HOSTS_PATH, "wb") as f:
+            f.write(payload)
     finally:
         if was_readonly:
             try:
@@ -278,8 +307,7 @@ def _write_hosts_safe(new_content: str) -> None:
 def pin_hosts(ip="94.130.180.225"):
     """Закрепление хостов Antigravity/Gemini в системном файле hosts."""
     try:
-        with open(HOSTS_PATH, "r", encoding="utf-8", errors="ignore") as f:
-            content = f.read()
+        content, orig_enc = _read_hosts_preserving_encoding()
     except Exception as e:
         return False, f"Ошибка чтения hosts: {e}"
 
@@ -304,7 +332,7 @@ def pin_hosts(ip="94.130.180.225"):
 
     new_content = "\n".join(lines)
     try:
-        _write_hosts_safe(new_content)
+        _write_hosts_safe(new_content, encoding=orig_enc)
         clean_leaking_nrpt_rules()
         flush_os_dns_cache()
         return True, f"Хосты успешно привязаны к {ip} (DNS кэш очищен)"
@@ -317,8 +345,7 @@ def pin_hosts(ip="94.130.180.225"):
 def unpin_hosts():
     """Удаление привязок из hosts и возврат к штатному состоянию."""
     try:
-        with open(HOSTS_PATH, "r", encoding="utf-8", errors="ignore") as f:
-            content = f.read()
+        content, orig_enc = _read_hosts_preserving_encoding()
     except Exception as e:
         return False, f"Ошибка чтения hosts: {e}"
 
@@ -336,10 +363,9 @@ def unpin_hosts():
 
     new_content = "\n".join(lines)
     try:
-        with open(HOSTS_PATH, "w", encoding="utf-8") as f:
-            f.write(new_content)
+        _write_hosts_safe(new_content, encoding=orig_enc)
         clean_leaking_nrpt_rules()
-        subprocess.run(["ipconfig", "/flushdns"], capture_output=True)
+        flush_os_dns_cache()
         return True, "Привязки успешно удалены из hosts"
     except PermissionError:
         return False, "Отказано в доступе (требуются права Администратора)"
@@ -414,7 +440,7 @@ class ProxyWatchdog:
                 self._last_vpn_state = active
                 state_str = "ВКЛЮЧЁН" if active else "ВЫКЛЮЧЕН"
                 self.log(f"[*] Обнаружено изменение состояния VPN ({state_str}). Сброс DNS-кэша и перепроверка маршрута...")
-                subprocess.run(["ipconfig", "/flushdns"], capture_output=True, creationflags=_NO_WINDOW)
+                flush_os_dns_cache()
                 return True
         except Exception:
             pass

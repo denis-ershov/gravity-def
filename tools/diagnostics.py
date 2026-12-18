@@ -24,6 +24,7 @@ if current_dir not in sys.path:
     sys.path.insert(0, current_dir)
 
 from tools.version import APP_VERSION
+from tools.proc_utils import run_hidden
 from tools.unlocker_core import (
     get_binary_paths, get_daemon_status, get_daemon_info, parse_tcp_global,
     inspect_binary_cached,
@@ -75,7 +76,7 @@ def check_nrpt_rules():
 
     cmd = ["powershell", "-NoProfile", "-Command", "Get-DnsClientNrptRule -ErrorAction Stop | Select-Object Namespace, NameServers, Comment | Format-Table -AutoSize"]
     try:
-        res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="ignore", timeout=5)
+        res = run_hidden(cmd, capture_output=True, text=True, encoding="utf-8", errors="ignore", timeout=5)
     except subprocess.TimeoutExpired:
         print("  [-] Проверка NRPT превысила лимит ожидания.")
         return
@@ -289,7 +290,7 @@ def detect_active_vpn():
                 "Where-Object { $_.Status -eq 'Up' } | "
                 "Select-Object Name, InterfaceDescription | ConvertTo-Json -Compress"
             )
-            res = subprocess.run(
+            res = run_hidden(
                 ["powershell", "-NoProfile", "-Command", ps],
                 capture_output=True, text=True, encoding="utf-8", errors="ignore", timeout=4
             )
@@ -340,8 +341,14 @@ _GLOG_TS_RE = re.compile(r"(?:^|ERROR:\s*logging before google\.Init:\s*)[IWEF](
 _ISO_TS_RE = re.compile(r"(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})")
 _RATE_LIMIT_RE = re.compile(r"resource_exhausted|quota exceeded|rate.?limit|status.?code.?429|code 429", re.I)
 _VERIFY_RE = re.compile(r"verificationRequired|verification_required|verify your account", re.I)
-_SUBSCRIPTION_RE = re.compile(r"subscription.?required|google.?one|ai.?plus|ai.?pro|ai.?ultra|plan.?required|not.?subscribed|paid.?tier.?required|free.?tier.?unavailable", re.I)
-_LICENSE_RE = re.compile(r"tosViolation|no_license|license_required|#3501", re.I)
+_SUBSCRIPTION_RE = re.compile(
+    r"subscription.?required|google.?one|ai.?plus|ai.?pro|ai.?ultra|plan.?required"
+    r"|not.?subscribed|paid.?tier.?required|free.?tier.?unavailable"
+    r"|loadcodeassist response has no paid tier|plans of the unified session:\s*0 listed"
+    r"|status.?code.?402|http\s*402|payment.?required",
+    re.I,
+)
+_LICENSE_RE = re.compile(r"tosViolation|no_license|license_required|licenxe_required|#3501", re.I)
 _SAFETY_RE = re.compile(
     r"blocked by content safety filters|flagged as potentially unsafe"
     r"|finish_reason_prohibited_content|finish_reason_generated_content_safety"
