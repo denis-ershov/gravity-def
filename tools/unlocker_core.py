@@ -280,11 +280,55 @@ def get_binary_paths():
     for p in candidate_paths:
         if not p:
             continue
+        if sys.platform != "win32":
+            p = unwrap_posix_exec_wrapper(p)
         norm = os.path.normpath(p).lower()
         if os.path.isfile(p) and _is_valid_target_binary(p) and norm not in seen:
             seen.add(norm)
             found.append(p)
     return found
+
+def unwrap_posix_exec_wrapper(bpath: str) -> str:
+    """
+    Разворачивает POSIX `#!`-обёртки (например, Homebrew Cask `/opt/homebrew/bin/agy`),
+    извлекая реальный путь к исполняемому файлу из строки `exec ... "/path/to/agy"`.
+    Если файл не является текстовым wrapper-скриптом, возвращает исходный путь.
+    """
+    try:
+        if not os.path.isfile(bpath) or os.path.getsize(bpath) > 65536:
+            return bpath
+        with open(bpath, "rb") as f:
+            head = f.read(2)
+            if head != b"#!":
+                return bpath
+            raw = head + f.read()
+        text = raw.decode("utf-8", errors="ignore")
+    except OSError:
+        return bpath
+
+    import shlex
+    for line in text.splitlines()[1:]:
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        try:
+            tokens = shlex.split(s, comments=True)
+        except ValueError:
+            tokens = s.split()
+        if not tokens:
+            continue
+        idx = 0
+        if tokens[0] == "exec":
+            idx = 1
+            while idx < len(tokens) and tokens[idx].startswith("-"):
+                idx += 2 if tokens[idx] == "-a" else 1
+        while idx < len(tokens) and "=" in tokens[idx] and not tokens[idx].startswith("/"):
+            idx += 1
+        if idx < len(tokens):
+            cand = tokens[idx]
+            if cand.startswith("/") and os.path.isfile(cand):
+                return os.path.realpath(cand)
+    return bpath
 
 _BINARY_STATUS_MEM_CACHE = {}
 

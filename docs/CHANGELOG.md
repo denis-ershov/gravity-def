@@ -12,6 +12,17 @@
 - `tools/diagnostics.py` — проверка NRPT пропускается на других платформах. Таймаут, ошибка запуска PowerShell и ненулевой код выхода отображаются как сбой проверки.
 - `docs/SYSTEM_ARCHITECTURE.md` — описан общий источник статуса GUI и консольного отчёта. Миграции не требуются.
 
+## [2.9.1] — 2026-12-23
+
+### 🍏 Разворачивание Homebrew / POSIX `#!`-обёрток для `agy` на macOS и Linux
+
+#### 📋 Список изменённых файлов:
+* `tools/unlocker_core.py` — Добавлена функция `unwrap_posix_exec_wrapper()`, автоматически разворачивающая Homebrew Cask / POSIX `#!`-скрипты (например `/opt/homebrew/bin/agy`) до реального исполняемого файла `agy`.
+* `crates/gravity-cli/src/patcher.rs` — Добавлены `parse_posix_exec_wrapper()` и `unwrap_posix_exec_wrapper()` для macOS/Linux + юнит-тест `test_parse_homebrew_exec_wrapper`.
+* `tools/version.py`, `crates/gravity-cli/Cargo.toml`, `AntigravityUnlocker.exe` — Обновлены до `2.9.1` и пересобраны.
+
+---
+
 ## [2.9.0] — 2026-12-18
 
 ### 🔇 Полное устранение мелькающих окон PowerShell/CMD + гейт `license_required` (Antigravity 2.40)

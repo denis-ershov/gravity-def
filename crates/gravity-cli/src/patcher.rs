@@ -98,7 +98,7 @@ pub fn find_candidate_binaries(extra_binaries: &[String]) -> Vec<PathBuf> {
         ];
         for p in mac_paths {
             let path = PathBuf::from(p);
-            let resolved = fs::canonicalize(&path).unwrap_or(path);
+            let resolved = unwrap_posix_exec_wrapper(&fs::canonicalize(&path).unwrap_or(path));
             if resolved.is_file() && is_valid_binary_name(&resolved) && !candidates.contains(&resolved) {
                 candidates.push(resolved);
             }
@@ -195,7 +195,7 @@ pub fn find_candidate_binaries(extra_binaries: &[String]) -> Vec<PathBuf> {
 
         for p in linux_paths {
             let path = PathBuf::from(p);
-            let resolved = fs::canonicalize(&path).unwrap_or(path);
+            let resolved = unwrap_posix_exec_wrapper(&fs::canonicalize(&path).unwrap_or(path));
             if resolved.is_file() && is_valid_binary_name(&resolved) && !candidates.contains(&resolved) {
                 candidates.push(resolved);
             }
@@ -203,6 +203,110 @@ pub fn find_candidate_binaries(extra_binaries: &[String]) -> Vec<PathBuf> {
     }
 
     candidates
+}
+
+/// Парсит POSIX `#!`-обёртку (например Homebrew Cask `/opt/homebrew/bin/agy`)
+/// и возвращает абсолютный путь целевого бинарника из строки `exec ...`.
+pub fn parse_posix_exec_wrapper(script: &str) -> Option<PathBuf> {
+    let mut lines = script.lines();
+    if !lines.next()?.starts_with("#!") {
+        return None;
+    }
+    for line in lines {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let tokens = split_shell_tokens(trimmed);
+        if tokens.is_empty() {
+            continue;
+        }
+        let mut idx = 0;
+        if tokens[0] == "exec" {
+            idx = 1;
+            while idx < tokens.len() && tokens[idx].starts_with('-') {
+                idx += if tokens[idx] == "-a" { 2 } else { 1 };
+            }
+        }
+        while idx < tokens.len() && tokens[idx].contains('=') && !tokens[idx].starts_with('/') {
+            idx += 1;
+        }
+        if let Some(target) = tokens.get(idx) {
+            if target.starts_with('/') {
+                return Some(PathBuf::from(target));
+            }
+        }
+    }
+    None
+}
+
+fn split_shell_tokens(line: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = line.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some('\'') => {
+                if ch == '\'' {
+                    quote = None;
+                } else {
+                    cur.push(ch);
+                }
+            }
+            Some('"') => {
+                if ch == '"' {
+                    quote = None;
+                } else if ch == '\\' {
+                    if let Some(next_ch) = chars.next() {
+                        cur.push(next_ch);
+                    }
+                } else {
+                    cur.push(ch);
+                }
+            }
+            None => match ch {
+                '\'' | '"' => quote = Some(ch),
+                '\\' => {
+                    if let Some(next_ch) = chars.next() {
+                        cur.push(next_ch);
+                    }
+                }
+                c if c.is_whitespace() => {
+                    if !cur.is_empty() {
+                        tokens.push(std::mem::take(&mut cur));
+                    }
+                }
+                '#' if cur.is_empty() => break,
+                _ => cur.push(ch),
+            },
+            Some(_) => unreachable!(),
+        }
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    tokens
+}
+
+#[allow(dead_code)]
+fn unwrap_posix_exec_wrapper(path: &Path) -> PathBuf {
+    let meta = match fs::metadata(path) {
+        Ok(m) if m.is_file() && m.len() <= 65_536 => m,
+        _ => return path.to_path_buf(),
+    };
+    let _ = meta;
+    if let Ok(bytes) = fs::read(path) {
+        if bytes.starts_with(b"#!") {
+            let text = String::from_utf8_lossy(&bytes);
+            if let Some(target) = parse_posix_exec_wrapper(&text) {
+                if target.is_file() {
+                    return fs::canonicalize(&target).unwrap_or(target);
+                }
+            }
+        }
+    }
+    path.to_path_buf()
 }
 
 #[allow(dead_code)]
@@ -532,5 +636,22 @@ mod tests {
         replace_slice_inplace(&mut buf, SIG_INEXIGIBLE, SIG_INELIGIBLE);
         replace_slice_inplace(&mut buf, SIG_AG_PROXY, SIG_HTTPS_PROXY);
         assert_eq!(buf, orig);
+    }
+
+    #[test]
+    fn test_parse_homebrew_exec_wrapper() {
+        let script = "#!/bin/sh\n# Homebrew cask wrapper\nexec '/Applications/Antigravity.app/Contents/Resources/bin/agy' \"$@\"\n";
+        assert_eq!(
+            parse_posix_exec_wrapper(script),
+            Some(PathBuf::from("/Applications/Antigravity.app/Contents/Resources/bin/agy"))
+        );
+
+        let script_env = "#!/usr/bin/env bash\nexec FOO=1 \"/opt/homebrew/Caskroom/antigravity/2.42/Antigravity.app/Contents/Resources/bin/agy\" \"$@\"\n";
+        assert_eq!(
+            parse_posix_exec_wrapper(script_env),
+            Some(PathBuf::from("/opt/homebrew/Caskroom/antigravity/2.42/Antigravity.app/Contents/Resources/bin/agy"))
+        );
+
+        assert_eq!(parse_posix_exec_wrapper("not a script"), None);
     }
 }
